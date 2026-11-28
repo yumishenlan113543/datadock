@@ -30,6 +30,15 @@ pub struct Task {
     /// untouched. Defaults to `false` when omitted from the config file.
     #[serde(default)]
     scan_contents: bool,
+    /// Whether to verify copied files against their source afterwards.
+    ///
+    /// When `true`, every file copied in a run is compared with its source
+    /// once the copy finishes; files that are missing from the destination or
+    /// whose contents differ are copied again. Files that were not copied in
+    /// the run are not verified. Defaults to `false` when omitted from the
+    /// config file.
+    #[serde(default)]
+    verify: bool,
 }
 
 /// The parsed top-level contents of the `tasks.toml` config file.
@@ -50,12 +59,19 @@ impl Task {
     /// The fields are private so tasks can only be built through this
     /// constructor from outside `core::task`; call [`Task::validate`] before
     /// persisting the task.
-    pub fn new(name: String, src: PathBuf, dst: PathBuf, scan_contents: bool) -> Self {
+    pub fn new(
+        name: String,
+        src: PathBuf,
+        dst: PathBuf,
+        scan_contents: bool,
+        verify: bool,
+    ) -> Self {
         Self {
             name,
             src,
             dst,
             scan_contents,
+            verify,
         }
     }
     /// Return this task's human-readable name.
@@ -245,7 +261,9 @@ impl Task {
     ///
     /// Returns the thread's [`thread::JoinHandle`], which resolves to a
     /// `(path, error message)` pair for each failed file, or an error if a
-    /// source file cannot be inspected while building the list.
+    /// source file cannot be inspected while building the list, or while
+    /// creating a destination directory. When `verify` is enabled, a file that
+    /// cannot be compared after copying is also reported as a failed file.
     fn run(&self, mp: &MultiProgress) -> io::Result<CopyThreadJoinHandle> {
         // Determine which files to copy.
         let files_to_copy = self.compute_files_to_copy()?;
@@ -279,10 +297,84 @@ impl Task {
         // Clone `src`, `dst` and the bar so the copy thread can use them.
         let src = self.src.clone();
         let dst = self.dst.clone();
+        let verify = self.verify;
         let bar = bar.clone();
 
         Ok(thread::spawn(move || {
-            copy_file_list(&src, &dst, &files_to_copy, &bar)
+            // Copy the files that need to be copied, reporting progress to the bar.
+            let mut result = copy_file_list(&src, &dst, &files_to_copy, &bar);
+
+            // Verify the destination files after copying, and retry any that
+            // are missing or differ from their source.
+            if verify && !files_to_copy.is_empty() {
+                bar.println(format!("Verifying files in {}...", dst.display()));
+                let mut retry_list: Vec<(PathBuf, u64)> = Vec::new();
+                for (src_path, size) in &files_to_copy {
+                    let dst_path = dst.join(src_path);
+                    match files_differ(&src.join(src_path), &dst_path) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            bar.println(format!(
+                                "Verification failed: \"{}\" differs from its copy in \"{}\", adding to the retry list...",
+                                src_path.display(),
+                                dst.display()
+                            ));
+                            retry_list.push((src_path.clone(), *size));
+                        }
+                        // A missing destination copy means the original copy
+                        // failed, so retry it as well.
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            bar.println(format!(
+                                "Verification failed: \"{}\" is missing from \"{}\", adding to the retry list...",
+                                src_path.display(),
+                                dst.display()
+                            ));
+                            retry_list.push((src_path.clone(), *size));
+                        }
+                        // Any other comparison error is reported as a failed
+                        // file, without aborting verification of the rest.
+                        Err(error) => {
+                            warn!(
+                                "Failed to verify \"{}\" against \"{}\": {error}",
+                                src_path.display(),
+                                dst_path.display()
+                            );
+                            if let Ok(failures) = &mut result {
+                                failures.push((src.join(src_path), error.to_string()));
+                            }
+                        }
+                    }
+                }
+                if !retry_list.is_empty() {
+                    let total_bytes: u64 = retry_list.iter().map(|(_, size)| *size).sum();
+                    bar.set_prefix(format!("Retrying {}", bar.prefix()));
+                    bar.set_position(0);
+                    bar.set_length(total_bytes);
+                    match copy_file_list(&src, &dst, &retry_list, &bar) {
+                        Ok(mut retried_failures) => {
+                            if let Ok(failures) = &mut result {
+                                // Retried files are now reported by the retry
+                                // result, so drop their original failure entries.
+                                failures.retain(|(path, _)| {
+                                    !retry_list.iter().any(|(rel, _)| src.join(rel) == *path)
+                                });
+                                failures.append(&mut retried_failures);
+                            }
+                        }
+                        // A retry error (for example, failing to create a
+                        // directory) aborts the task.
+                        Err(error) => {
+                            if result.is_ok() {
+                                result = Err(error);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Finish the progress bar so it doesn't linger on the screen after the task is done.
+            bar.finish();
+            result
         }))
     }
     /// Perform a dry run of this task, returning the absolute paths of every source.
@@ -436,6 +528,19 @@ mod tests {
             src: src.to_path_buf(),
             dst: dst.to_path_buf(),
             scan_contents,
+            verify: false,
+        }
+    }
+
+    /// Build a [`Task`] with both content scanning and post-copy verification
+    /// enabled.
+    fn verified_task(name: &str, src: &Path, dst: &Path) -> Task {
+        Task {
+            name: name.to_string(),
+            src: src.to_path_buf(),
+            dst: dst.to_path_buf(),
+            scan_contents: true,
+            verify: true,
         }
     }
 
@@ -765,6 +870,26 @@ mod tests {
         handle.join().unwrap().unwrap();
 
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"hello");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn run_with_verify_copies_files() {
+        let dir = temp_dir("run_verify");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        write_file(&src.join("a.txt"), b"hello");
+        write_file(&src.join("sub").join("b.txt"), b"world");
+        fs::create_dir_all(&dst).unwrap();
+
+        let mp = hidden_multi_progress();
+        let handle = verified_task("t", &src, &dst).run(&mp).unwrap();
+        handle.join().unwrap().unwrap();
+
+        // Verification runs after the copy and leaves identical files in place.
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"hello");
+        assert_eq!(fs::read(dst.join("sub").join("b.txt")).unwrap(), b"world");
 
         fs::remove_dir_all(&dir).unwrap();
     }
