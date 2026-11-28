@@ -170,21 +170,58 @@ mod tests {
 
     #[test]
     fn deserializes_multiple_tasks() {
-        let toml = r#"
+        let dir = temp_dir("deserializes_multiple_tasks");
+        let toml = format!(
+            r#"
             [[tasks]]
             name = "photos"
-            src = "/home/user/photos"
-            dst = "/backup/photos"
+            src = "{}"
+            dst = "{}"
             scan_contents = true
 
             [[tasks]]
             name = "docs"
-            src = "/home/user/docs"
-            dst = "/backup/docs"
+            src = "{}"
+            dst = "{}"
             scan_contents = false
-        "#;
-        let list: TasksList = toml::from_str(toml).unwrap();
+        "#,
+            toml_path(&dir.join("photos")),
+            toml_path(&dir.join("backup").join("photos")),
+            toml_path(&dir.join("docs")),
+            toml_path(&dir.join("backup").join("docs")),
+        );
+        let list: TasksList = toml::from_str(&toml).unwrap();
         assert_eq!(list.tasks.len(), 2);
+    }
+
+    #[test]
+    fn deserializes_verify_flag_and_defaults_to_false() {
+        let dir = temp_dir("deserializes_verify_flag");
+        let toml = format!(
+            r#"
+            [[tasks]]
+            name = "verified"
+            src = "{}"
+            dst = "{}"
+            verify = true
+
+            [[tasks]]
+            name = "unverified"
+            src = "{}"
+            dst = "{}"
+        "#,
+            toml_path(&dir.join("photos")),
+            toml_path(&dir.join("backup").join("photos")),
+            toml_path(&dir.join("docs")),
+            toml_path(&dir.join("backup").join("docs")),
+        );
+        let list: TasksList = toml::from_str(&toml).unwrap();
+
+        // `verify` is optional and defaults to `false`, and an explicit value
+        // survives a round trip through the serializer.
+        let serialized = toml::to_string_pretty(&list).unwrap();
+        assert!(serialized.contains("verify = true"));
+        assert!(serialized.contains("verify = false"));
     }
 
     #[test]
@@ -223,8 +260,13 @@ mod tests {
         let dst = dir.join("backup").join("photos");
 
         let mut list = TasksList::default();
-        list.tasks
-            .push(Task::new("photos".into(), src.clone(), dst.clone(), true));
+        list.tasks.push(Task::new(
+            "photos".into(),
+            src.clone(),
+            dst.clone(),
+            true,
+            false,
+        ));
         list.save_to(&config_path).unwrap();
 
         assert!(config_path.exists());
@@ -281,6 +323,7 @@ mod tests {
             PathBuf::from("relative/photos"),
             dir.join("backup"),
             true,
+            false,
         ));
 
         let result = list.save_to(&config_path);
@@ -366,8 +409,13 @@ mod tests {
 
         let mut list = TasksList::default();
         list.load_from(&config_path).unwrap();
-        list.tasks
-            .push(Task::new("photos".into(), src.clone(), dst.clone(), true));
+        list.tasks.push(Task::new(
+            "photos".into(),
+            src.clone(),
+            dst.clone(),
+            true,
+            false,
+        ));
         list.save_to(&config_path).unwrap();
 
         assert_eq!(list.tasks.len(), 1);
@@ -414,7 +462,8 @@ mod tests {
         let dst = dir.join("backup").join("photos");
         let mut list = TasksList::default();
         list.load_from(&config_path).unwrap();
-        list.tasks.push(Task::new("photos".into(), src, dst, false));
+        list.tasks
+            .push(Task::new("photos".into(), src, dst, false, false));
         list.save_to(&config_path).unwrap();
 
         assert_eq!(list.tasks.len(), 2);
@@ -495,8 +544,13 @@ mod tests {
 
         let mut list = TasksList::default();
         list.load_from(&config_path).unwrap();
-        list.tasks
-            .push(Task::new("photos".into(), src.clone(), dst.clone(), true));
+        list.tasks.push(Task::new(
+            "photos".into(),
+            src.clone(),
+            dst.clone(),
+            true,
+            false,
+        ));
         list.save_to(&config_path).unwrap();
         list.tasks.remove(0);
         list.save_to(&config_path).unwrap();

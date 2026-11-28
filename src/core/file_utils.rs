@@ -194,7 +194,6 @@ pub(super) fn copy_file_list(
         }
     }
 
-    bar.finish();
     info!("Finished copying to \"{}\"", dst.display());
     Ok(failures)
 }
@@ -584,7 +583,8 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
 
         // The second entry's source does not exist, so that copy fails, but the
-        // remaining files are still copied and the bar is finished normally.
+        // remaining files are still copied. The bar is finished by the caller
+        // (`Task::run`), not by `copy_file_list`.
         let files = vec![
             (PathBuf::from("good.txt"), 2),
             (PathBuf::from("missing.txt"), 0),
@@ -599,7 +599,6 @@ mod tests {
         let (failed_path, error_message) = &failures[0];
         assert_eq!(failed_path, &src.join("missing.txt"));
         assert!(!error_message.is_empty());
-        assert!(bar.is_finished());
 
         fs::remove_dir_all(&dir).unwrap();
     }

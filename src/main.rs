@@ -113,6 +113,11 @@ fn add_task_interactively(tasks_list: &mut TasksList) {
         .default(false)
         .interact()
         .unwrap();
+    let verify: bool = Confirm::new()
+        .with_prompt("Verify file contents in destination after copying?")
+        .default(false)
+        .interact()
+        .unwrap();
 
     // Print a divider before confirming the task addition.
     print_divider();
@@ -120,24 +125,22 @@ fn add_task_interactively(tasks_list: &mut TasksList) {
     // Confirm with the user before adding the task to the list.
     if Confirm::new()
         .with_prompt(format!(
-            "Adding task \"{}\" with source \"{}\" and destination \"{}\", {}. Continue?",
+            "Adding task \"{}\" with source \"{}\" and destination \"{}\", {} scanning contents. \
+            It will {} verify destination after copying. Continue?",
             name,
             src.display(),
             dst.display(),
-            if scan_contents {
-                "scanning contents"
-            } else {
-                "not scanning contents"
-            }
+            if scan_contents { "" } else { "not" },
+            if verify { "" } else { "not" }
         ))
-        .default(false)
+        .default(true)
         .interact()
         .unwrap()
     {
         // Add the task directly to the list and persist it.
         tasks_list
             .tasks
-            .push(Task::new(name, src, dst, scan_contents));
+            .push(Task::new(name, src, dst, scan_contents, verify));
         if let Err(e) = tasks_list.save() {
             error!("Failed to add task: {e}");
             eprintln!("Error adding task: {e}");
