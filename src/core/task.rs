@@ -1,6 +1,8 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -9,7 +11,15 @@ use serde::{Deserialize, Serialize};
 
 use super::file_utils::{FailedFiles, collect_files, copy_file_list, files_differ};
 
-type CopyThreadJoinHandle = thread::JoinHandle<io::Result<FailedFiles>>;
+type CopyThreadJoinHandle = thread::JoinHandle<io::Result<TaskOutcome>>;
+
+/// The result of a task's background copy thread.
+pub struct TaskOutcome {
+    /// Files that failed to copy or verify.
+    pub failures: FailedFiles,
+    /// Whether a cancellation was requested before the task finished.
+    pub cancelled: bool,
+}
 
 /// A single backup/copy task, deserialized from a `tasks.toml` entry.
 ///
@@ -260,11 +270,16 @@ impl Task {
     /// them while reporting progress to a bar registered under `mp`.
     ///
     /// Returns the thread's [`thread::JoinHandle`], which resolves to a
-    /// `(path, error message)` pair for each failed file, or an error if a
-    /// source file cannot be inspected while building the list, or while
-    /// creating a destination directory. When `verify` is enabled, a file that
-    /// cannot be compared after copying is also reported as a failed file.
-    fn run(&self, mp: &MultiProgress) -> io::Result<CopyThreadJoinHandle> {
+    /// [`TaskOutcome`] describing the failed files and whether the task was
+    /// cancelled, or an error if a source file cannot be inspected while
+    /// building the list, or while creating a destination directory. When
+    /// `verify` is enabled, a file that cannot be compared after copying is
+    /// also reported as a failed file.
+    ///
+    /// Copying stops when `cancel` becomes `true`: the file currently being
+    /// copied is finished, verification is skipped, and the outcome reports
+    /// `cancelled`.
+    fn run(&self, mp: &MultiProgress, cancel: Arc<AtomicBool>) -> io::Result<CopyThreadJoinHandle> {
         // Determine which files to copy.
         let files_to_copy = self.compute_files_to_copy()?;
         if files_to_copy.is_empty() {
@@ -302,14 +317,21 @@ impl Task {
 
         Ok(thread::spawn(move || {
             // Copy the files that need to be copied, reporting progress to the bar.
-            let mut result = copy_file_list(&src, &dst, &files_to_copy, &bar);
+            let mut result = copy_file_list(&src, &dst, &files_to_copy, &bar, || {
+                cancel.load(Ordering::Relaxed)
+            });
 
             // Verify the destination files after copying, and retry any that
-            // are missing or differ from their source.
-            if verify && !files_to_copy.is_empty() {
+            // are missing or differ from their source. A cancelled run skips
+            // verification and does not retry any files.
+            if verify && !files_to_copy.is_empty() && !cancel.load(Ordering::Relaxed) {
                 bar.println(format!("Verifying files in {}...", dst.display()));
                 let mut retry_list: Vec<(PathBuf, u64)> = Vec::new();
                 for (src_path, size) in &files_to_copy {
+                    // Stop verifying once a cancellation was requested.
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let dst_path = dst.join(src_path);
                     match files_differ(&src.join(src_path), &dst_path) {
                         Ok(false) => {}
@@ -345,12 +367,14 @@ impl Task {
                         }
                     }
                 }
-                if !retry_list.is_empty() {
+                if !retry_list.is_empty() && !cancel.load(Ordering::Relaxed) {
                     let total_bytes: u64 = retry_list.iter().map(|(_, size)| *size).sum();
                     bar.set_prefix(format!("Retrying {}", bar.prefix()));
                     bar.set_position(0);
                     bar.set_length(total_bytes);
-                    match copy_file_list(&src, &dst, &retry_list, &bar) {
+                    match copy_file_list(&src, &dst, &retry_list, &bar, || {
+                        cancel.load(Ordering::Relaxed)
+                    }) {
                         Ok(mut retried_failures) => {
                             if let Ok(failures) = &mut result {
                                 // Retried files are now reported by the retry
@@ -372,9 +396,18 @@ impl Task {
                 }
             }
 
-            // Finish the progress bar so it doesn't linger on the screen after the task is done.
-            bar.finish();
-            result
+            // Mark the bar as abandoned, not completed, when the task was
+            // cancelled so the display does not imply that it finished.
+            let cancelled = cancel.load(Ordering::Relaxed);
+            if cancelled {
+                bar.abandon();
+            } else {
+                bar.finish();
+            }
+            result.map(|failures| TaskOutcome {
+                failures,
+                cancelled,
+            })
         }))
     }
     /// Perform a dry run of this task, returning the absolute paths of every source.
@@ -394,22 +427,52 @@ impl TasksList {
     /// Schedule every task on its own background thread and return the
     /// [`thread::JoinHandle`]s so the caller can wait for them to finish.
     ///
-    /// Each handle resolves to a `(path, error message)` pair for each file that
-    /// failed to copy. Each task registers its own [`ProgressBar`] under `mp`, which
-    /// the caller uses to render all bars together.
+    /// Returns the scheduled handles, any scheduling errors, and the number of
+    /// tasks that were skipped because cancellation was requested before they
+    /// could start.
+    ///
+    /// Each handle resolves to a [`TaskOutcome`] describing the files that
+    /// failed to copy and whether the task was cancelled. Each task registers
+    /// its own [`ProgressBar`] under `mp`, which the caller uses to render all
+    /// bars together.
+    ///
+    /// The same `cancel` flag is shared with every task thread; setting it to
+    /// `true` makes each running task stop after its current file. Tasks that
+    /// have not started yet are skipped and included in the returned skip
+    /// count.
     ///
     /// A task whose source or destination directory is missing or is not a
     /// directory is skipped with a message; any other scheduling failure is
-    /// collected into the returned error list. The remaining tasks still run.
-    pub fn run(&self, mp: &MultiProgress) -> (Vec<CopyThreadJoinHandle>, Vec<io::Error>) {
+    /// collected into the returned error list. The remaining tasks still run
+    /// unless a cancellation was requested.
+    pub fn run(
+        &self,
+        mp: &MultiProgress,
+        cancel: Arc<AtomicBool>,
+    ) -> (Vec<CopyThreadJoinHandle>, Vec<io::Error>, usize) {
         let mut join_handles = Vec::new();
         let mut errors = Vec::new();
+        let mut skipped_by_cancel = 0usize;
 
         for task in &self.tasks {
+            if cancel.load(Ordering::Relaxed) {
+                skipped_by_cancel += 1;
+                info!(
+                    "Task \"{}\" skipped because a cancellation was requested",
+                    task.name
+                );
+                let _ = mp.println(format!(
+                    "Task \"{}\" skipped because a cancellation was requested",
+                    task.name
+                ));
+                continue;
+            }
+
             if task.directories_exist() {
                 info!("Starting task \"{}\"...", task.name);
                 let _ = mp.println(format!("Starting task \"{}\"", task.name));
-                match task.run(mp) {
+                let task_cancel = Arc::clone(&cancel);
+                match task.run(mp, task_cancel) {
                     Ok(join_handle) => {
                         info!("Task \"{}\" scheduled on a background thread", task.name);
                         join_handles.push(join_handle);
@@ -431,7 +494,7 @@ impl TasksList {
             }
         }
 
-        (join_handles, errors)
+        (join_handles, errors, skipped_by_cancel)
     }
     /// Perform a dry run of every task in `self`, printing the results to `out`.
     ///
@@ -547,6 +610,16 @@ mod tests {
     /// A [`MultiProgress`] whose bars never render, keeping test output clean.
     fn hidden_multi_progress() -> MultiProgress {
         MultiProgress::with_draw_target(ProgressDrawTarget::hidden())
+    }
+
+    /// A cancellation flag that has not been set.
+    fn not_cancelled() -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(false))
+    }
+
+    /// A cancellation flag that has already been set.
+    fn cancelled() -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(true))
     }
 
     #[test]
@@ -866,9 +939,11 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
 
         let mp = hidden_multi_progress();
-        let handle = task("t", &src, &dst).run(&mp).unwrap();
-        handle.join().unwrap().unwrap();
+        let handle = task("t", &src, &dst).run(&mp, not_cancelled()).unwrap();
+        let outcome = handle.join().unwrap().unwrap();
 
+        assert!(!outcome.cancelled);
+        assert!(outcome.failures.is_empty());
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"hello");
 
         fs::remove_dir_all(&dir).unwrap();
@@ -884,12 +959,92 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
 
         let mp = hidden_multi_progress();
-        let handle = verified_task("t", &src, &dst).run(&mp).unwrap();
-        handle.join().unwrap().unwrap();
+        let handle = verified_task("t", &src, &dst)
+            .run(&mp, not_cancelled())
+            .unwrap();
+        let outcome = handle.join().unwrap().unwrap();
+
+        assert!(!outcome.cancelled);
+        assert!(outcome.failures.is_empty());
 
         // Verification runs after the copy and leaves identical files in place.
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"hello");
         assert_eq!(fs::read(dst.join("sub").join("b.txt")).unwrap(), b"world");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn run_stops_without_copying_when_cancelled() {
+        let dir = temp_dir("run_cancelled");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        write_file(&src.join("a.txt"), b"hello");
+        fs::create_dir_all(&dst).unwrap();
+
+        let mp = hidden_multi_progress();
+        let handle = task("t", &src, &dst).run(&mp, cancelled()).unwrap();
+        let outcome = handle.join().unwrap().unwrap();
+
+        // The cancellation was observed before the first file, so nothing was
+        // copied and no copy failures were reported.
+        assert!(outcome.cancelled);
+        assert!(outcome.failures.is_empty());
+        assert!(!dst.join("a.txt").exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn run_skips_verification_when_cancelled() {
+        let dir = temp_dir("run_cancelled_verify");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        write_file(&src.join("a.txt"), b"hello");
+        fs::create_dir_all(&dst).unwrap();
+
+        let mp = hidden_multi_progress();
+        let handle = verified_task("t", &src, &dst)
+            .run(&mp, cancelled())
+            .unwrap();
+        let outcome = handle.join().unwrap().unwrap();
+
+        // Cancellation must not be undone by the verification/retry pass: the
+        // un-copied file stays absent and is not reported as a failed file.
+        assert!(outcome.cancelled);
+        assert!(outcome.failures.is_empty());
+        assert!(!dst.join("a.txt").exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tasks_list_run_skips_all_tasks_when_cancelled() {
+        let dir = temp_dir("run_list_cancel");
+        let src1 = dir.join("src1");
+        let dst1 = dir.join("dst1");
+        let src2 = dir.join("src2");
+        let dst2 = dir.join("dst2");
+        write_file(&src1.join("a.txt"), b"a");
+        write_file(&src2.join("b.txt"), b"b");
+        fs::create_dir_all(&dst1).unwrap();
+        fs::create_dir_all(&dst2).unwrap();
+
+        let tasks = TasksList {
+            tasks: vec![task("t1", &src1, &dst1), task("t2", &src2, &dst2)],
+        };
+
+        let mp = hidden_multi_progress();
+        let (handles, errors, skipped_by_cancel) = tasks.run(&mp, cancelled());
+
+        // Tasks that have not started are skipped rather than scheduled, and
+        // the caller is told how many were skipped so it can report the run as
+        // cancelled.
+        assert!(handles.is_empty());
+        assert!(errors.is_empty());
+        assert_eq!(skipped_by_cancel, 2);
+        assert!(!dst1.join("a.txt").exists());
+        assert!(!dst2.join("b.txt").exists());
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -911,12 +1066,15 @@ mod tests {
         };
 
         let mp = hidden_multi_progress();
-        let (handles, errors) = tasks.run(&mp);
+        let (handles, errors, skipped_by_cancel) = tasks.run(&mp, not_cancelled());
 
         assert!(errors.is_empty());
+        assert_eq!(skipped_by_cancel, 0);
         assert_eq!(handles.len(), 2);
         for handle in handles {
-            handle.join().unwrap().unwrap();
+            let outcome = handle.join().unwrap().unwrap();
+            assert!(!outcome.cancelled);
+            assert!(outcome.failures.is_empty());
         }
 
         assert_eq!(fs::read(dst1.join("a.txt")).unwrap(), b"a");
@@ -935,12 +1093,13 @@ mod tests {
         };
 
         let mp = hidden_multi_progress();
-        let (handles, errors) = tasks.run(&mp);
+        let (handles, errors, skipped_by_cancel) = tasks.run(&mp, not_cancelled());
 
         // A task whose source directory is missing is skipped, not reported as
         // an error, so neither a handle nor a startup error is produced.
         assert!(handles.is_empty());
         assert!(errors.is_empty());
+        assert_eq!(skipped_by_cancel, 0);
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -962,10 +1121,11 @@ mod tests {
         };
 
         let mp = hidden_multi_progress();
-        let (handles, errors) = tasks.run(&mp);
+        let (handles, errors, skipped_by_cancel) = tasks.run(&mp, not_cancelled());
 
         // The skipped task produces no error, and the remaining task still runs.
         assert!(errors.is_empty());
+        assert_eq!(skipped_by_cancel, 0);
         assert_eq!(handles.len(), 1);
         for handle in handles {
             handle.join().unwrap().unwrap();

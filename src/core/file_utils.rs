@@ -132,11 +132,16 @@ fn first_symlink_in_parent(root: &Path, rel: &Path) -> io::Result<Option<PathBuf
 /// A file that fails to copy is skipped (any existing destination is left
 /// intact) and its absolute source path and error message are collected; the
 /// remaining files are still copied.
+///
+/// Copying stops early when `is_cancelled` returns `true`. Cancellation is
+/// observed between files, so the file currently being copied is finished
+/// first; the failures collected so far are returned.
 pub(super) fn copy_file_list(
     src: &Path,
     dst: &Path,
     files: &[(PathBuf, u64)],
     bar: &ProgressBar,
+    is_cancelled: impl Fn() -> bool,
 ) -> io::Result<FailedFiles> {
     info!(
         "Copying {} file(s) from \"{}\" to \"{}\"",
@@ -145,8 +150,15 @@ pub(super) fn copy_file_list(
         dst.display()
     );
     let mut failures = Vec::new();
+    let mut cancelled = false;
 
     for (rel, _size) in files {
+        // Stop before starting another file once a cancellation was requested.
+        if is_cancelled() {
+            cancelled = true;
+            break;
+        }
+
         // Source path = src / relative path, target = dst / relative path.
         let src_path = src.join(rel);
         let target = dst.join(rel);
@@ -194,7 +206,14 @@ pub(super) fn copy_file_list(
         }
     }
 
-    info!("Finished copying to \"{}\"", dst.display());
+    if cancelled {
+        info!(
+            "Stopped copying to \"{}\" because a cancellation was requested",
+            dst.display()
+        );
+    } else {
+        info!("Finished copying to \"{}\"", dst.display());
+    }
     Ok(failures)
 }
 
@@ -566,10 +585,64 @@ mod tests {
             (PathBuf::from("a.txt"), 1),
             (PathBuf::from("sub").join("b.txt"), 1),
         ];
-        copy_file_list(&src, &dst, &files, &hidden_bar()).unwrap();
+        copy_file_list(&src, &dst, &files, &hidden_bar(), || false).unwrap();
 
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"a");
         assert_eq!(fs::read(dst.join("sub").join("b.txt")).unwrap(), b"b");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copy_file_list_stops_before_copying_when_cancelled() {
+        let dir = temp_dir("copy_list_cancel");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        write_file(&src.join("a.txt"), b"a");
+        write_file(&src.join("sub").join("b.txt"), b"b");
+
+        let files = vec![
+            (PathBuf::from("a.txt"), 1),
+            (PathBuf::from("sub").join("b.txt"), 1),
+        ];
+        let failures = copy_file_list(&src, &dst, &files, &hidden_bar(), || true).unwrap();
+
+        // A cancellation observed before the first file leaves the destination
+        // untouched and reports no copy failures.
+        assert!(failures.is_empty());
+        assert!(!dst.join("a.txt").exists());
+        assert!(!dst.join("sub").join("b.txt").exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copy_file_list_stops_after_current_file_when_cancelled() {
+        let dir = temp_dir("copy_list_cancel_mid");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        write_file(&src.join("a.txt"), b"a");
+        write_file(&src.join("sub").join("b.txt"), b"b");
+
+        let files = vec![
+            (PathBuf::from("a.txt"), 1),
+            (PathBuf::from("sub").join("b.txt"), 1),
+        ];
+        // Allow the first file to copy, then request cancellation before the
+        // second one starts.
+        let checks = std::cell::Cell::new(0);
+        let is_cancelled = || {
+            let call = checks.get();
+            checks.set(call + 1);
+            call > 0
+        };
+        let failures = copy_file_list(&src, &dst, &files, &hidden_bar(), is_cancelled).unwrap();
+
+        // The file being copied is finished, the next one is not started, and
+        // no copy failure is reported.
+        assert!(failures.is_empty());
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"a");
+        assert!(!dst.join("sub").join("b.txt").exists());
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -590,7 +663,7 @@ mod tests {
             (PathBuf::from("missing.txt"), 0),
         ];
         let bar = hidden_bar();
-        let failures = copy_file_list(&src, &dst, &files, &bar).unwrap();
+        let failures = copy_file_list(&src, &dst, &files, &bar, || false).unwrap();
 
         // The good file is copied and the missing one is recorded as a failure
         // together with its error message.
@@ -616,7 +689,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dst.join("sub")).unwrap();
 
         let files = vec![(PathBuf::from("sub").join("a.txt"), 1)];
-        let failures = copy_file_list(&src, &dst, &files, &hidden_bar()).unwrap();
+        let failures = copy_file_list(&src, &dst, &files, &hidden_bar(), || false).unwrap();
 
         // The file is reported as failed and nothing is written through the
         // link, which itself is left intact.
@@ -650,7 +723,7 @@ mod tests {
 
         let files = vec![(PathBuf::from("dir_a"), 0)];
         let bar = hidden_bar();
-        let failures = copy_file_list(&src, &dst, &files, &bar).unwrap();
+        let failures = copy_file_list(&src, &dst, &files, &bar, || false).unwrap();
 
         // The failed copy is recorded (path and error message), and the
         // existing destination is intact.
