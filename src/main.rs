@@ -3,6 +3,8 @@ mod core;
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, Subcommand};
 use dialoguer::{Confirm, Input, Select};
@@ -203,6 +205,12 @@ fn remove_task_interactively(tasks_list: &mut TasksList) {
 
 /// Run the configured tasks or perform a dry run of them, logging progress and
 /// results to the log file and printing a summary to the console.
+///
+/// When running tasks (as opposed to a dry run), Ctrl-C requests cooperative
+/// cancellation through a shared flag. The first Ctrl-C lets each running task
+/// finish its current file and then stop; tasks that have not started are
+/// skipped. A second Ctrl-C exits immediately. A cancelled run exits with code
+/// `130`.
 fn run(tasks_list: &TasksList, dry_run: bool) {
     // Nothing to do when no tasks are defined.
     if tasks_list.tasks.is_empty() {
@@ -225,23 +233,44 @@ fn run(tasks_list: &TasksList, dry_run: bool) {
             }
         }
         false => {
+            // Share a cancellation flag between the Ctrl-C handler and the task
+            // threads. The first Ctrl-C requests cancellation; a second one
+            // exits immediately instead of waiting for the current files.
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_for_signal = Arc::clone(&cancel);
+            ctrlc::set_handler(move || {
+                if !cancel_for_signal.swap(true, Ordering::SeqCst) {
+                    info!("Ctrl-C received; cancelling all tasks");
+                }
+            })
+            .unwrap_or_else(|e| {
+                error!("Failed to set Ctrl-C handler: {e}");
+                eprintln!("Failed to set Ctrl-C handler: {e}");
+                std::process::exit(1);
+            });
+
             // Run the tasks.
             println!("Running the tasks...");
             let progress = MultiProgress::new();
-            let (handles, startup_errors) = tasks_list.run(&progress);
+            let (handles, startup_errors, skipped_by_cancel) = tasks_list.run(&progress, cancel);
             let mut copy_errors = Vec::new();
             let mut thread_panics = Vec::new();
             let mut failed_files = Vec::new();
 
             // Wait for every task thread and tally the results.
             let mut succeeded = 0usize;
+            let mut cancelled_tasks = 0usize;
             let mut failed: usize = startup_errors.len();
             for handle in handles {
                 match handle.join() {
-                    Ok(Ok(failures)) => {
+                    Ok(Ok(outcome)) => {
                         // The thread finished and the internal logic executed successfully.
-                        failed_files.extend(failures);
-                        succeeded += 1;
+                        failed_files.extend(outcome.failures);
+                        if outcome.cancelled {
+                            cancelled_tasks += 1;
+                        } else {
+                            succeeded += 1;
+                        }
                     }
                     Ok(Err(e)) => {
                         // The thread finished but the internal logic failed.
@@ -298,6 +327,22 @@ fn run(tasks_list: &TasksList, dry_run: bool) {
                 "Run finished: {succeeded} task(s) succeeded, \
                         {failed} task(s) failed, {failed_file_count} file(s) failed."
             );
+
+            // A cancelled run is reported separately and uses the conventional
+            // exit code for an interrupt. Tasks that had not started when the
+            // cancellation arrived are included in `skipped_by_cancel`.
+            if cancelled_tasks > 0 || skipped_by_cancel > 0 {
+                info!(
+                    "Run cancelled: {cancelled_tasks} running task(s) stopped, \
+                            {skipped_by_cancel} task(s) skipped"
+                );
+                println!(
+                    "Run cancelled: {cancelled_tasks} running task(s) stopped, \
+                            {skipped_by_cancel} task(s) skipped."
+                );
+                let _ = std::io::stdout().flush();
+                std::process::exit(130);
+            }
 
             // Any failed task or file must be visible to scripts and the caller,
             // even though the remaining tasks were still attempted.

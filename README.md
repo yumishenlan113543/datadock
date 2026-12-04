@@ -156,9 +156,11 @@ Run finished: 2 task(s) succeeded, 0 task(s) failed, 0 file(s) failed.
 ```
 
 - The first two counts are **tasks**; the last is **individual files**.
-- A task is counted as failed when planning its file list fails, when its copy thread returns an error, or when its thread panics.
+- A task is counted as failed when planning its file list fails, when its copy thread returns an error, when it is cancelled, or when its thread panics. Tasks skipped because cancellation arrived before they started are also counted as failed.
 - A task whose individual files fail to copy or fail verification still counts as succeeded, but those files are counted separately.
 - Tasks skipped because `src` or `dst` is missing are not counted at all.
+
+Press Ctrl-C to cancel a run. Each running task finishes the file it is currently copying, then stops before starting the next one; tasks that have not started are skipped. Verification is skipped for a cancelled task. Files that were already copied remain in place. Cancelled and skipped tasks are counted as failed, and the run prints a cancellation message and exits with code `130`. Press Ctrl-C a second time to exit immediately without waiting for the current files; a temporary file being written at that moment may be left behind.
 
 Useful commands:
 
@@ -217,7 +219,7 @@ A dry run does not create destination directories, copy or delete files, show pr
 
 ### Exit codes
 
-`datadock` exits with code `0` on success and `1` on failure.
+`datadock` exits with code `0` on success, `1` on failure, and `130` when a run is cancelled with Ctrl-C.
 
 Exit code `1` is returned when:
 
@@ -227,6 +229,8 @@ Exit code `1` is returned when:
 - any task fails;
 - any file fails to copy or verify; or
 - a task's scan fails during a dry run.
+
+Exit code `130` is returned when a run is cancelled with Ctrl-C. Running tasks that were stopped and tasks that had not started when the cancellation arrived are counted as failed in the summary, and files that were not copied before the cancellation are left for the next run.
 
 Tasks skipped because `src` or `dst` is missing do not change the exit code.
 
@@ -241,6 +245,8 @@ For each task, `datadock`:
 3. Computes the files that must be copied: those missing from `dst`, plus—when `scan_contents` is `true`—those whose `dst` copy differs from `src`.
 4. Copies each such file to the matching relative location under `dst`, preserving the directory structure.
 5. When `verify` is `true`, compares every file copied in the run with its source and copies again any that are missing from `dst` or whose contents differ (see [Verification](#verification)).
+
+If the run is cancelled with Ctrl-C, step 4 stops before the next file and step 5 is skipped; tasks that had not started are skipped as well. Files that were not copied are left for the next run.
 
 ### Both directories must exist
 
@@ -293,11 +299,13 @@ Symlinks are **not followed**. A symlink is skipped whether it points to a regul
 
 ### Copy safety
 
-Each file is streamed in fixed-size chunks to a temporary file in the same directory as its destination. The source file's permission bits are copied to the temporary file, and the temporary file is atomically renamed into place only after it has been written completely. A failed copy therefore never truncates or corrupts an existing destination file.
+Each file is streamed in fixed-size chunks to a temporary file in the same directory as its destination. The source file's permission bits are copied to the temporary file, and the temporary file is atomically renamed into place only after it has been written completely. A failed copy therefore never truncates or corrupts an existing destination file. A second Ctrl-C, or any other immediate termination, can leave a temporary file behind because the copy threads are not allowed to finish.
 
 ### Concurrency
 
 Tasks are planned one at a time on the main thread: each task's source and destination are scanned and its copy list is computed before it is scheduled. The actual file copying for each task then runs on its own background thread, and progress bars for all copying tasks are rendered together. A failure in one task does not prevent the others from running.
+
+Cancellation is cooperative. Ctrl-C sets a shared flag that every task checks before starting each file, so a running task finishes the file in progress and then stops before the next one. Verification is skipped for a cancelled task, which means a cancellation cannot be undone by the verification retry pass. Tasks that have not started when the cancellation arrives are skipped before they are scheduled and are counted as failed by the run summary. A second Ctrl-C exits immediately without waiting for the current files to finish.
 
 ---
 
