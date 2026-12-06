@@ -1,11 +1,152 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use log::{debug, info, warn};
 use tempfile::NamedTempFile;
 
-use crate::core::task::TasksList;
+use crate::core::task::{Task, TasksList};
+
+/// Return whether the directed graph contains a cycle.
+fn has_cycle<'a>(
+    node: &'a Path, // The current node being visited in the DFS.
+    graph: &HashMap<&'a Path, Vec<&'a Path>>,
+    visited: &mut HashSet<&'a Path>, // Tracks nodes that have been fully processed.
+    rec_stack: &mut HashSet<&'a Path>, // Tracks nodes in the current recursion stack to detect back edges.
+) -> bool {
+    // If the node is already in the recursion stack, we have found a cycle.
+    if rec_stack.contains(node) {
+        return true;
+    }
+
+    // If the node has already been visited and fully processed, skip it.
+    if visited.contains(node) {
+        return false;
+    }
+
+    // Mark the current node as visited and add it to the recursion stack.
+    rec_stack.insert(node);
+
+    // Recursively visit all the neighbors of the current node.
+    if let Some(neighbors) = graph.get(node) {
+        for &neighbor in neighbors {
+            if has_cycle(neighbor, graph, visited, rec_stack) {
+                return true;
+            }
+        }
+    }
+
+    // Remove the node from the recursion stack and mark it as fully processed.
+    rec_stack.remove(node);
+    visited.insert(node);
+
+    false
+}
+
+impl Task {
+    /// Validate this task's configuration, returning an error when it is
+    /// invalid.
+    ///
+    /// A task is rejected when either path is relative or contains a `..`
+    /// component, when a path that exists is not a directory, or when the
+    /// source and destination are identical or nested (which would back a
+    /// directory up into itself).
+    fn validate(&self) -> io::Result<()> {
+        let name = self.name();
+        let src = self.src();
+        let dst = self.dst();
+
+        // Reject relative paths, which are ambiguous about the intended root.
+        if !src.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task \"{}\": source path \"{}\" must be absolute",
+                    name,
+                    src.display()
+                ),
+            ));
+        }
+        if !dst.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task \"{}\": destination path \"{}\" must be absolute",
+                    name,
+                    dst.display()
+                ),
+            ));
+        }
+
+        // Reject `..` components before canonicalizing: a path such as
+        // `/a/b/../c` is ambiguous about which directory is meant.
+        if src.components().any(|c| c == Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task \"{}\": source path \"{}\" must not contain \"..\"",
+                    name,
+                    src.display()
+                ),
+            ));
+        }
+        if dst.components().any(|c| c == Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task \"{}\": destination path \"{}\" must not contain \"..\"",
+                    name,
+                    dst.display()
+                ),
+            ));
+        }
+
+        // A path that exists but is not a directory can never be a valid
+        // source or destination root. Missing paths are still allowed here:
+        // they may be on an unmounted removable drive, and the task is skipped
+        // at run time instead.
+        if src.exists() && !src.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task \"{}\": source path \"{}\" is not a directory",
+                    name,
+                    src.display()
+                ),
+            ));
+        }
+        if dst.exists() && !dst.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task \"{}\": destination path \"{}\" is not a directory",
+                    name,
+                    dst.display()
+                ),
+            ));
+        }
+
+        // Resolve symlinks where possible (falling back to the already-absolute
+        // path when it doesn't exist yet) so nesting through a symlink is also
+        // caught.
+        let canonical_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+        let canonical_dst = fs::canonicalize(dst).unwrap_or_else(|_| dst.to_path_buf());
+        if canonical_dst.starts_with(&canonical_src) || canonical_src.starts_with(&canonical_dst) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task \"{}\": source \"{}\" and destination \"{}\" must not be identical or nested",
+                    name,
+                    src.display(),
+                    dst.display()
+                ),
+            ));
+        }
+
+        Ok(())
+    }
+}
 
 impl TasksList {
     /// Reload the tasks from the user's `tasks.toml` config file, replacing the
@@ -54,9 +195,7 @@ impl TasksList {
         // Reject invalid tasks (relative or nested/identical paths) before
         // committing them, so a bad config never replaces a previously-loaded
         // one.
-        for task in &parsed.tasks {
-            task.validate()?;
-        }
+        parsed.validate()?;
 
         // Commit the parsed, validated tasks.
         *self = parsed;
@@ -77,9 +216,7 @@ impl TasksList {
     fn save_to(&self, config_path: &Path) -> io::Result<()> {
         // Refuse to persist an invalid list so a bad in-memory state cannot
         // corrupt the config file.
-        for task in &self.tasks {
-            task.validate()?;
-        }
+        self.validate()?;
 
         // Serialize first so a serialization failure leaves the file untouched.
         let content = toml::to_string_pretty(self).map_err(|e| {
@@ -111,6 +248,57 @@ impl TasksList {
 
         Ok(())
     }
+    /// Validate the current task list, returning an error if any task is invalid.
+    fn validate(&self) -> io::Result<()> {
+        // Validate each task individually.
+        for task in &self.tasks {
+            task.validate()?;
+        }
+
+        // Canonicalize each path (falling back to the raw path when it does not
+        // exist yet) so a cycle introduced through a symlink is also caught,
+        // matching the nesting check in `Task::validate`.
+        let canonical: Vec<(PathBuf, PathBuf)> = self
+            .tasks
+            .iter()
+            .map(|task| {
+                (
+                    fs::canonicalize(task.src()).unwrap_or_else(|_| task.src().to_path_buf()),
+                    fs::canonicalize(task.dst()).unwrap_or_else(|_| task.dst().to_path_buf()),
+                )
+            })
+            .collect();
+
+        // Build a directed graph of task paths, with each task's source pointing
+        // to its destination. A cycle means tasks would copy into each other's
+        // sources.
+        let mut graph: HashMap<&Path, Vec<&Path>> = HashMap::new();
+        for (src, dst) in &canonical {
+            graph.entry(src.as_path()).or_default().push(dst.as_path());
+            graph.entry(dst.as_path()).or_default();
+        }
+
+        // Perform a DFS from each node in the graph to detect cycles. The
+        // recursion stack is cleared between start nodes; `visited` is shared
+        // because a fully processed node never needs to be explored again.
+        let mut visited: HashSet<&Path> = HashSet::new();
+        let mut rec_stack: HashSet<&Path> = HashSet::new();
+        for &start_node in graph.keys() {
+            rec_stack.clear();
+            // If a cycle is detected starting from this node, return an error.
+            if has_cycle(start_node, &graph, &mut visited, &mut rec_stack) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Detected a cycle in the task list involving \"{}\"",
+                        start_node.display()
+                    ),
+                ));
+            }
+        }
+
+        Ok(())
+    }
     /// Resolve the platform-specific path to the `tasks.toml` config file.
     fn default_config_path() -> io::Result<std::path::PathBuf> {
         // Resolve the platform-specific config directory for this application.
@@ -126,7 +314,6 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::core::task::Task;
 
     /// Build a unique, per-test temp directory that is safe to write to and
     /// clean up afterwards.
@@ -150,10 +337,167 @@ mod tests {
         path.to_string_lossy().replace('\\', "/")
     }
 
+    /// Create a file at `path` (and its parent directories) with `contents`.
+    fn write_file(path: &std::path::Path, contents: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+
+    /// Build a [`Task`] pointing at the given source and destination paths.
+    fn task(name: &str, src: &std::path::Path, dst: &std::path::Path) -> Task {
+        Task::new(
+            name.to_string(),
+            src.to_path_buf(),
+            dst.to_path_buf(),
+            true,
+            false,
+        )
+    }
+
     #[test]
     fn default_has_no_tasks() {
         let list = TasksList::default();
         assert!(list.tasks.is_empty());
+    }
+
+    #[test]
+    fn validate_rejects_relative_src() {
+        let root = temp_dir("validate_relative_src");
+        let t = task(
+            "t",
+            Path::new("photos"),
+            &root.join("backup").join("photos"),
+        );
+        assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_relative_dst() {
+        let root = temp_dir("validate_relative_dst");
+        let t = task(
+            "t",
+            &root.join("home").join("user").join("photos"),
+            Path::new("backup"),
+        );
+        assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_src_with_parent_dir() {
+        let root = temp_dir("validate_src_parent_dir");
+        let t = task(
+            "t",
+            &root
+                .join("home")
+                .join("user")
+                .join("photos")
+                .join("..")
+                .join("other"),
+            &root.join("backup").join("photos"),
+        );
+        assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_dst_with_parent_dir() {
+        let root = temp_dir("validate_dst_parent_dir");
+        let t = task(
+            "t",
+            &root.join("home").join("user").join("photos"),
+            &root.join("backup").join("..").join("photos"),
+        );
+        assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_identical_paths() {
+        let root = temp_dir("validate_identical");
+        let path = root.join("home").join("user").join("photos");
+        let t = task("t", &path, &path);
+        assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_dst_nested_in_src() {
+        let root = temp_dir("validate_dst_nested");
+        let src = root.join("home").join("user").join("photos");
+        let t = task("t", &src, &src.join("backup"));
+        assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_src_nested_in_dst() {
+        let root = temp_dir("validate_src_nested");
+        let dst = root.join("home").join("user").join("photos");
+        let t = task("t", &dst.join("sub"), &dst);
+        assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn validate_accepts_sibling_paths() {
+        let root = temp_dir("validate_siblings");
+        let t = task(
+            "t",
+            &root.join("home").join("user").join("photos"),
+            &root.join("backup").join("photos"),
+        );
+        assert!(t.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_src_that_is_a_file() {
+        let root = temp_dir("validate_src_file");
+        let src = root.join("not_a_dir");
+        write_file(&src, b"x");
+
+        let t = task("t", &src, &root.join("backup"));
+        assert!(t.validate().is_err());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_dst_that_is_a_file() {
+        let root = temp_dir("validate_dst_file");
+        let dst = root.join("not_a_dir");
+        write_file(&dst, b"x");
+
+        let t = task("t", &root.join("photos"), &dst);
+        assert!(t.validate().is_err());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn validate_accepts_missing_directories() {
+        let root = temp_dir("validate_missing_dirs");
+        fs::create_dir_all(&root).unwrap();
+
+        // Missing paths are allowed so a task on an unmounted drive can be
+        // skipped at run time instead of rejecting the whole config.
+        let t = task("t", &root.join("photos"), &root.join("backup"));
+        assert!(t.validate().is_ok());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_rejects_nesting_through_symlink() {
+        let dir = temp_dir("validate_symlink");
+        let src = dir.join("src");
+        let link = dir.join("link");
+        fs::create_dir_all(src.join("backup")).unwrap();
+        std::os::unix::fs::symlink(&src, &link).unwrap();
+
+        // `link` points at `src`, so `link/backup` is nested inside `src` even
+        // though the paths do not look related before canonicalization.
+        let t = task("t", &src, &link.join("backup"));
+        assert!(t.validate().is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -724,6 +1068,152 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_from_rejects_cycles() {
+        let dir = temp_dir("rejects_cycles");
+        let config_path = dir.join("tasks.toml");
+        let a = toml_path(&dir.join("a"));
+        let b = toml_path(&dir.join("b"));
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+                [[tasks]]
+                name = "a-to-b"
+                src = "{a}"
+                dst = "{b}"
+
+                [[tasks]]
+                name = "b-to-a"
+                src = "{b}"
+                dst = "{a}"
+            "#
+            ),
+        )
+        .unwrap();
+
+        let mut list = TasksList::default();
+        let result = list.load_from(&config_path);
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // A rejected config must not replace the previous contents.
+        assert!(list.tasks.is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_from_accepts_task_chain() {
+        let dir = temp_dir("accepts_task_chain");
+        let config_path = dir.join("tasks.toml");
+        let a = toml_path(&dir.join("a"));
+        let b = toml_path(&dir.join("b"));
+        let c = toml_path(&dir.join("c"));
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+                [[tasks]]
+                name = "a-to-b"
+                src = "{a}"
+                dst = "{b}"
+
+                [[tasks]]
+                name = "b-to-c"
+                src = "{b}"
+                dst = "{c}"
+            "#
+            ),
+        )
+        .unwrap();
+
+        let mut list = TasksList::default();
+        list.load_from(&config_path).unwrap();
+
+        // A chain is not a cycle, so it must load successfully.
+        assert_eq!(list.tasks.len(), 2);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_rejects_cycle_through_symlink() {
+        let dir = temp_dir("rejects_symlink_cycle");
+        let config_path = dir.join("tasks.toml");
+        let real_a = dir.join("real_a");
+        let real_b = dir.join("real_b");
+        let link_b = dir.join("link_b");
+
+        fs::create_dir_all(&real_a).unwrap();
+        fs::create_dir_all(&real_b).unwrap();
+        std::os::unix::fs::symlink(&real_b, &link_b).unwrap();
+
+        // `link_b` resolves to `real_b`, so these two tasks form a cycle only
+        // after canonicalization.
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+                [[tasks]]
+                name = "a-to-b"
+                src = "{}"
+                dst = "{}"
+
+                [[tasks]]
+                name = "b-to-a"
+                src = "{}"
+                dst = "{}"
+            "#,
+                toml_path(&real_a),
+                toml_path(&link_b),
+                toml_path(&real_b),
+                toml_path(&real_a),
+            ),
+        )
+        .unwrap();
+
+        let mut list = TasksList::default();
+        let result = list.load_from(&config_path);
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_rejects_cycle_without_writing() {
+        let dir = temp_dir("save_rejects_cycle");
+        let config_path = dir.join("tasks.toml");
+        let a = dir.join("a");
+        let b = dir.join("b");
+
+        fs::create_dir_all(&dir).unwrap();
+        let original = "# untouched\n";
+        fs::write(&config_path, original).unwrap();
+
+        let list = TasksList {
+            tasks: vec![
+                Task::new("a-to-b".into(), a.clone(), b.clone(), true, false),
+                Task::new("b-to-a".into(), b, a, true, false),
+            ],
+        };
+
+        let result = list.save_to(&config_path);
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
 
         fs::remove_dir_all(&dir).unwrap();
     }

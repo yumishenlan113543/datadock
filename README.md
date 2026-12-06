@@ -355,11 +355,12 @@ A file that cannot be parsed as TOML is reported as an error; a completely empty
 
 ### Validation rules
 
-Tasks are validated both when the file is loaded and when a task is added interactively:
+Tasks are validated whenever the list is loaded or saved (including when a task is added or removed):
 
 - `src` and `dst` must be absolute paths without `..` components.
 - Any path that already exists must be a directory.
 - The two must be distinct, with neither nested inside the other (also checked through symlinks).
+- The tasks must not form a cycle, where one task's `dst` is another task's `src` and the chain eventually loops back (also checked through symlinks).
 
 Missing directories are allowed — the task is skipped at run time until both exist (see [Both directories must exist](#both-directories-must-exist)).
 
