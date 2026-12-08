@@ -6,7 +6,7 @@
 
 > **Positioning:** `datadock` is a tool for simple file backups (like photos and videos). If you need more advanced options, please look for another backup tool.
 
-Each backup job is called a **task**. Tasks are declared in a single TOML config file. Every task is planned on the main thread and copied on its own background thread, with progress shown in the terminal and detailed logging written to a file.
+Each backup job is called a **task**. Tasks are declared in a single TOML config file. Every task is planned and copied on its own background thread, with progress shown in the terminal and detailed logging written to a file.
 
 - **Incremental** — only files that are missing from the destination are copied, plus—when a task enables `scan_contents`—files that have changed (compared by size first, then by content).
 - **Optional verification** — when a task enables `verify`, files copied in the run are compared with their source afterwards, and any that are missing from the destination or differ are copied again.
@@ -156,11 +156,11 @@ Run finished: 2 task(s) succeeded, 0 task(s) failed, 0 file(s) failed.
 ```
 
 - The first two counts are **tasks**; the last is **individual files**.
-- A task is counted as failed when planning its file list fails, when its copy thread returns an error, when it is cancelled, or when its thread panics. Tasks skipped because cancellation arrived before they started are also counted as failed.
+- A task is counted as failed when planning its file list fails, when copying returns an error, or when its thread panics. Cancelled tasks and tasks skipped because cancellation arrived before they started are not included in the failed count; they are reported in a separate cancellation message (see below).
 - A task whose individual files fail to copy or fail verification still counts as succeeded, but those files are counted separately.
 - Tasks skipped because `src` or `dst` is missing are not counted at all.
 
-Press Ctrl-C to cancel a run. Each running task finishes the file it is currently copying, then stops before starting the next one; tasks that have not started are skipped. Verification is skipped for a cancelled task. Files that were already copied remain in place. Cancelled and skipped tasks are counted as failed, and the run prints a cancellation message and exits with code `130`. Press Ctrl-C a second time to exit immediately without waiting for the current files; a temporary file being written at that moment may be left behind.
+Press Ctrl-C to cancel a run. Each running task finishes the file it is currently copying, then stops before starting the next one; tasks that have not started are skipped. Verification is skipped for a cancelled task. Files that were already copied remain in place. The run prints a separate cancellation message reporting how many tasks were stopped or skipped, then exits with code `130`. Press Ctrl-C a second time to exit immediately without waiting for the current files; a temporary file being written at that moment may be left behind.
 
 Useful commands:
 
@@ -230,7 +230,7 @@ Exit code `1` is returned when:
 - any file fails to copy or verify; or
 - a task's scan fails during a dry run.
 
-Exit code `130` is returned when a run is cancelled with Ctrl-C. Running tasks that were stopped and tasks that had not started when the cancellation arrived are counted as failed in the summary, and files that were not copied before the cancellation are left for the next run.
+Exit code `130` is returned when a run is cancelled with Ctrl-C. The cancellation message reports how many tasks were stopped or skipped because of the cancellation; they are not included in the failed count. Files that were not copied before the cancellation are left for the next run.
 
 Tasks skipped because `src` or `dst` is missing do not change the exit code.
 
@@ -303,9 +303,9 @@ Each file is streamed in fixed-size chunks to a temporary file in the same direc
 
 ### Concurrency
 
-Tasks are planned one at a time on the main thread: each task's source and destination are scanned and its copy list is computed before it is scheduled. The actual file copying for each task then runs on its own background thread, and progress bars for all copying tasks are rendered together. A failure in one task does not prevent the others from running.
+Tasks are scheduled one at a time on the main thread. Each started task then runs on its own background thread, where its source and destination are scanned, its copy list is computed, and its files are copied; progress bars for all running tasks are rendered together. A failure in one task does not prevent the others from running.
 
-Cancellation is cooperative. Ctrl-C sets a shared flag that every task checks before starting each file, so a running task finishes the file in progress and then stops before the next one. Verification is skipped for a cancelled task, which means a cancellation cannot be undone by the verification retry pass. Tasks that have not started when the cancellation arrives are skipped before they are scheduled and are counted as failed by the run summary. A second Ctrl-C exits immediately without waiting for the current files to finish.
+Cancellation is cooperative. Ctrl-C sets a shared flag that every task checks before starting each file, so a running task finishes the file in progress and then stops before the next one. Verification is skipped for a cancelled task, which means a cancellation cannot be undone by the verification retry pass. Tasks that have not started when the cancellation arrives are skipped before they are scheduled and are reported in the cancellation message. A second Ctrl-C exits immediately without waiting for the current files to finish.
 
 ---
 

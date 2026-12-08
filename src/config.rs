@@ -26,7 +26,7 @@ impl Task {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "Task \"{}\": source path \"{}\" must be absolute",
+                    "Task `{}`: source path \"{}\" must be absolute",
                     name,
                     src.display()
                 ),
@@ -36,7 +36,7 @@ impl Task {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "Task \"{}\": destination path \"{}\" must be absolute",
+                    "Task `{}`: destination path \"{}\" must be absolute",
                     name,
                     dst.display()
                 ),
@@ -49,7 +49,7 @@ impl Task {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "Task \"{}\": source path \"{}\" must not contain \"..\"",
+                    "Task `{}`: source path \"{}\" must not contain \"..\"",
                     name,
                     src.display()
                 ),
@@ -59,7 +59,7 @@ impl Task {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "Task \"{}\": destination path \"{}\" must not contain \"..\"",
+                    "Task `{}`: destination path \"{}\" must not contain \"..\"",
                     name,
                     dst.display()
                 ),
@@ -74,7 +74,7 @@ impl Task {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "Task \"{}\": source path \"{}\" is not a directory",
+                    "Task `{}`: source path \"{}\" is not a directory",
                     name,
                     src.display()
                 ),
@@ -84,7 +84,7 @@ impl Task {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "Task \"{}\": destination path \"{}\" is not a directory",
+                    "Task `{}`: destination path \"{}\" is not a directory",
                     name,
                     dst.display()
                 ),
@@ -100,7 +100,7 @@ impl Task {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "Task \"{}\": source \"{}\" and destination \"{}\" must not be identical or nested",
+                    "Task `{}`: source \"{}\" and destination \"{}\" must not be identical or nested",
                     name,
                     src.display(),
                     dst.display()
