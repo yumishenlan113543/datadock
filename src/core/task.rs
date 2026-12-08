@@ -31,11 +31,11 @@ pub struct TaskListOutcome {
     pub cancelled: usize,
     /// Files that failed to copy or verify across all tasks.
     pub failed_files: FailedFiles,
-    /// Errors that aborted a task, including while computing its file list or
-    /// copying its files.
+    /// Errors that aborted a task, each prefixed with the task name in the form
+    /// ``Task `name`: ...``.
     pub copy_errors: Vec<io::Error>,
-    /// Panics reported by task threads.
-    pub thread_panics: Vec<Box<dyn std::any::Any + Send + 'static>>,
+    /// Panics reported by task threads, paired with the task name.
+    pub thread_panics: Vec<(String, Box<dyn std::any::Any + Send + 'static>)>,
 }
 
 /// A single backup/copy task, deserialized from a `tasks.toml` entry.
@@ -94,7 +94,7 @@ impl TaskListOutcome {
     }
 
     /// Record the result of one task thread.
-    fn record(&mut self, result: thread::Result<io::Result<TaskOutcome>>) {
+    fn record(&mut self, name: &str, result: thread::Result<io::Result<TaskOutcome>>) {
         match result {
             Ok(Ok(outcome)) => {
                 // The thread finished and the internal logic executed successfully.
@@ -107,12 +107,15 @@ impl TaskListOutcome {
             }
             Ok(Err(error)) => {
                 // The thread finished but the internal logic failed.
-                self.copy_errors.push(error);
+                self.copy_errors.push(io::Error::new(
+                    error.kind(),
+                    format!("Task `{name}`: {error}"),
+                ));
                 self.failed += 1;
             }
             Err(panic) => {
                 // The thread panicked.
-                self.thread_panics.push(panic);
+                self.thread_panics.push((name.to_owned(), panic));
                 self.failed += 1;
             }
         }
@@ -174,7 +177,7 @@ impl Task {
     /// are not considered. A missing `src` or `dst` contributes an empty set
     /// rather than an error.
     fn compute_files_to_copy(&self) -> io::Result<Vec<(PathBuf, u64)>> {
-        info!("Computing files in task \"{}\" to copy...", self.name);
+        info!("Task `{}`: computing files to copy...", self.name);
 
         let src_files = collect_files(&self.src);
         let dst_files = collect_files(&self.dst);
@@ -193,7 +196,7 @@ impl Task {
             // from the source (size, then content).
             let should_copy = if !dst_files.contains(&dst_path) {
                 debug!(
-                    "Task \"{}\": \"{}\" is missing from \"{}\"",
+                    "Task `{}`: \"{}\" is missing from \"{}\"",
                     self.name,
                     rel.display(),
                     self.dst.display()
@@ -201,7 +204,7 @@ impl Task {
                 true
             } else if self.scan_contents && files_differ(&src_path, &dst_path)? {
                 debug!(
-                    "Task \"{}\": \"{}\" differs from its copy in \"{}\"",
+                    "Task `{}`: \"{}\" differs from its copy in \"{}\"",
                     self.name,
                     rel.display(),
                     self.dst.display()
@@ -218,7 +221,7 @@ impl Task {
         }
 
         debug!(
-            "Task \"{}\": {} file(s) need to be copied",
+            "Task `{}`: {} file(s) need to be copied",
             self.name,
             to_copy.len()
         );
@@ -259,13 +262,13 @@ impl Task {
         };
         if files_to_copy.is_empty() {
             info!(
-                "Task \"{}\": nothing to copy from \"{}\" (destination is up to date)",
+                "Task `{}`: nothing to copy from \"{}\" (destination is up to date)",
                 self.name,
                 self.src.display()
             );
         } else {
             info!(
-                "Task \"{}\": {} file(s) to copy from \"{}\" to \"{}\"",
+                "Task `{}`: {} file(s) to copy from \"{}\" to \"{}\"",
                 self.name,
                 files_to_copy.len(),
                 self.src.display(),
@@ -410,36 +413,39 @@ impl TasksList {
                 if cancel.load(Ordering::Relaxed) {
                     outcome.cancelled += 1;
                     info!(
-                        "Task \"{}\" skipped because a cancellation was requested",
+                        "Task `{}`: skipped because a cancellation was requested",
                         task.name
                     );
                     let _ = mp.println(format!(
-                        "Task \"{}\" skipped because a cancellation was requested",
+                        "Task `{}`: skipped because a cancellation was requested",
                         task.name
                     ));
                     continue;
                 }
 
                 if task.directories_exist() {
-                    info!("Starting task \"{}\"...", task.name);
-                    let _ = mp.println(format!("Starting task \"{}\"", task.name));
+                    info!("Task `{}`: starting...", task.name);
+                    let _ = mp.println(format!("Task `{}`: starting...", task.name));
                     let bar = mp.add(ProgressBar::new(0));
                     let task_cancel = Arc::clone(&cancel);
-                    join_handles.push(scope.spawn(move || task.run(bar, task_cancel)));
+                    join_handles.push((
+                        task.name.clone(),
+                        scope.spawn(move || task.run(bar, task_cancel)),
+                    ));
                 } else {
                     info!(
-                        "At least one folder for task \"{}\" is missing or not a directory, skipping...",
+                        "Task `{}`: at least one folder is missing or not a directory, skipping...",
                         task.name
                     );
                     let _ = mp.println(format!(
-                        "At least one folder for task \"{}\" is missing or not a directory, skipping...",
+                        "Task `{}`: at least one folder is missing or not a directory, skipping...",
                         task.name
                     ));
                 }
             }
 
-            for handle in join_handles {
-                outcome.record(handle.join());
+            for (name, handle) in join_handles {
+                outcome.record(&name, handle.join());
             }
         });
 
@@ -454,18 +460,18 @@ impl TasksList {
 
         for task in &self.tasks {
             if task.directories_exist() {
-                info!("Dry run for task \"{}\"...", task.name);
-                writeln!(out, "Dry run for task \"{}\"...", task.name).unwrap();
+                info!("Task `{}`: dry run...", task.name);
+                writeln!(out, "Task `{}`: dry run...", task.name).unwrap();
                 match task.dry_run() {
                     Ok(paths) => {
                         info!(
-                            "Task \"{}\" dry run found {} file(s) to copy",
+                            "Task `{}`: dry run found {} file(s) to copy",
                             task.name,
                             paths.len()
                         );
                         writeln!(
                             out,
-                            "Task \"{}\" dry run found {} file(s) to copy:",
+                            "Task `{}`: dry run found {} file(s) to copy:",
                             task.name,
                             paths.len()
                         )
@@ -476,18 +482,18 @@ impl TasksList {
                     }
                     Err(e) => {
                         failures += 1;
-                        warn!("Task \"{}\" dry run failed: {e}", task.name);
-                        writeln!(out, "Task \"{}\" dry run failed: {e}", task.name).unwrap();
+                        warn!("Task `{}`: dry run failed: {e}", task.name);
+                        writeln!(out, "Task `{}`: dry run failed: {e}", task.name).unwrap();
                     }
                 }
             } else {
                 info!(
-                    "At least one folder for task \"{}\" is missing or not a directory, skipping dry run...",
+                    "Task `{}`: at least one folder is missing or not a directory, skipping dry run...",
                     task.name
                 );
                 writeln!(
                     out,
-                    "At least one folder for task \"{}\" is missing or not a directory, skipping dry run...",
+                    "Task `{}`: at least one folder is missing or not a directory, skipping dry run...",
                     task.name
                 ).unwrap();
             }
@@ -970,28 +976,39 @@ mod tests {
         let mut outcome = TaskListOutcome::new();
 
         // A completed task counts as succeeded and contributes its failed files.
-        outcome.record(Ok(Ok(TaskOutcome {
-            failed_files: vec![(PathBuf::from("a.txt"), "copy failed".to_string())],
-            cancelled: false,
-        })));
+        outcome.record(
+            "t",
+            Ok(Ok(TaskOutcome {
+                failed_files: vec![(PathBuf::from("a.txt"), "copy failed".to_string())],
+                cancelled: false,
+            })),
+        );
         assert_eq!(outcome.succeeded, 1);
         assert_eq!(outcome.failed_files.len(), 1);
 
         // A cancelled task is counted separately from succeeded and failed.
-        outcome.record(Ok(Ok(TaskOutcome {
-            failed_files: Vec::new(),
-            cancelled: true,
-        })));
+        outcome.record(
+            "t",
+            Ok(Ok(TaskOutcome {
+                failed_files: Vec::new(),
+                cancelled: true,
+            })),
+        );
         assert_eq!(outcome.cancelled, 1);
 
         // A task that returned an error counts as failed and records the error.
-        outcome.record(Ok(Err(io::Error::other("task failed"))));
+        outcome.record("t", Ok(Err(io::Error::other("task failed"))));
         assert_eq!(outcome.copy_errors.len(), 1);
+        assert!(
+            outcome.copy_errors[0]
+                .to_string()
+                .contains("Task `t`: task failed")
+        );
         assert_eq!(outcome.failed, 1);
 
         // A task thread that panicked counts as failed and records the panic.
         let panic: thread::Result<io::Result<TaskOutcome>> = Err(Box::new("thread panicked"));
-        outcome.record(panic);
+        outcome.record("t", panic);
         assert_eq!(outcome.thread_panics.len(), 1);
         assert_eq!(outcome.failed, 2);
 
@@ -1060,8 +1077,8 @@ mod tests {
         let output = String::from_utf8(out).unwrap();
 
         assert_eq!(failures, 0);
-        assert!(output.contains("Dry run for task \"t\"..."));
-        assert!(output.contains("Task \"t\" dry run found 1 file(s) to copy:"));
+        assert!(output.contains("Task `t`: dry run..."));
+        assert!(output.contains("Task `t`: dry run found 1 file(s) to copy:"));
         assert!(output.contains(&src.join("a.txt").display().to_string()));
         // The dry run only prints; nothing is copied.
         assert!(!dst.join("a.txt").exists());

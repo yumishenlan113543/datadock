@@ -272,12 +272,12 @@ fn run(tasks_list: &TasksList, dry_run: bool) {
 
             // Handle task errors.
             for error in copy_errors {
-                error!("Task error: {error}");
-                eprintln!("Task error: {error}");
+                error!("{error}");
+                eprintln!("{error}");
             }
-            for panic in thread_panics {
-                error!("Thread panicked: {panic:?}");
-                eprintln!("Thread panicked: {panic:?}");
+            for (task_name, panic) in thread_panics {
+                error!("Task `{task_name}`: worker thread panicked: {panic:?}");
+                eprintln!("Task `{task_name}`: worker thread panicked: {panic:?}");
             }
             for (failed_file, error_message) in failed_files {
                 eprintln!(
