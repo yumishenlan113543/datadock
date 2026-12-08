@@ -12,7 +12,7 @@ use indicatif::MultiProgress;
 use log::{error, info, warn};
 use terminal_size::{Width, terminal_size};
 
-use core::task::{Task, TasksList};
+use core::task::{Task, TaskListOutcome, TasksList};
 
 /// Configure a file-only logger that writes to `app.log` in the platform user
 /// data directory (e.g. `~/.local/share/datadock/app.log` on Linux).
@@ -252,59 +252,28 @@ fn run(tasks_list: &TasksList, dry_run: bool) {
             // Run the tasks.
             println!("Running the tasks...");
             let progress = MultiProgress::new();
-            let (handles, startup_errors, skipped_by_cancel) = tasks_list.run(&progress, cancel);
-            let mut copy_errors = Vec::new();
-            let mut thread_panics = Vec::new();
-            let mut failed_files = Vec::new();
-
-            // Wait for every task thread and tally the results.
-            let mut succeeded = 0usize;
-            let mut cancelled_tasks = 0usize;
-            let mut failed: usize = startup_errors.len();
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok(outcome)) => {
-                        // The thread finished and the internal logic executed successfully.
-                        failed_files.extend(outcome.failures);
-                        if outcome.cancelled {
-                            cancelled_tasks += 1;
-                        } else {
-                            succeeded += 1;
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        // The thread finished but the internal logic failed.
-                        copy_errors.push(e);
-                        failed += 1;
-                    }
-                    Err(e) => {
-                        // The thread panicked.
-                        thread_panics.push(e);
-                        failed += 1;
-                    }
-                }
-            }
+            let TaskListOutcome {
+                succeeded,
+                failed,
+                cancelled,
+                failed_files,
+                copy_errors,
+                thread_panics,
+            } = tasks_list.run(&progress, cancel);
             let failed_file_count = failed_files.len();
 
             // Clear the progress bars so the final summary prints on a clean line.
             let _ = progress.clear();
+
             // Print a divider if there were any errors or failed files.
-            if !startup_errors.is_empty()
-                || !copy_errors.is_empty()
-                || !thread_panics.is_empty()
-                || !failed_files.is_empty()
-            {
+            if !copy_errors.is_empty() || !thread_panics.is_empty() || !failed_files.is_empty() {
                 print_divider()
             };
 
             // Handle task errors.
-            for error in startup_errors {
-                error!("Task error at startup: {error}");
-                eprintln!("Task error at startup: {error}");
-            }
             for error in copy_errors {
-                error!("Task error during copying: {error}");
-                eprintln!("Task error during copying: {error}");
+                error!("Task error: {error}");
+                eprintln!("Task error: {error}");
             }
             for panic in thread_panics {
                 error!("Thread panicked: {panic:?}");
@@ -329,17 +298,11 @@ fn run(tasks_list: &TasksList, dry_run: bool) {
             );
 
             // A cancelled run is reported separately and uses the conventional
-            // exit code for an interrupt. Tasks that had not started when the
-            // cancellation arrived are included in `skipped_by_cancel`.
-            if cancelled_tasks > 0 || skipped_by_cancel > 0 {
-                info!(
-                    "Run cancelled: {cancelled_tasks} running task(s) stopped, \
-                            {skipped_by_cancel} task(s) skipped"
-                );
-                println!(
-                    "Run cancelled: {cancelled_tasks} running task(s) stopped, \
-                            {skipped_by_cancel} task(s) skipped."
-                );
+            // exit code for an interrupt. The count includes running tasks that
+            // stopped and tasks skipped because cancellation arrived first.
+            if cancelled > 0 {
+                info!("Run cancelled: {cancelled} task(s) stopped or skipped");
+                println!("Run cancelled: {cancelled} task(s) stopped or skipped.");
                 let _ = std::io::stdout().flush();
                 std::process::exit(130);
             }

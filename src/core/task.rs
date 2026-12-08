@@ -11,14 +11,31 @@ use serde::{Deserialize, Serialize};
 
 use super::file_utils::{FailedFiles, collect_files, copy_file_list, files_differ};
 
-type CopyThreadJoinHandle = thread::JoinHandle<io::Result<TaskOutcome>>;
-
-/// The result of a task's background copy thread.
+/// The result of running a [`Task`].
 pub struct TaskOutcome {
     /// Files that failed to copy or verify.
-    pub failures: FailedFiles,
+    pub failed_files: FailedFiles,
     /// Whether a cancellation was requested before the task finished.
     pub cancelled: bool,
+}
+
+/// The combined result of running every task in a [`TasksList`].
+pub struct TaskListOutcome {
+    /// Number of tasks that finished without a task-level error or cancellation.
+    pub succeeded: usize,
+    /// Number of tasks that failed with an error or panic. Cancelled and
+    /// skipped tasks are counted separately in [`Self::cancelled`].
+    pub failed: usize,
+    /// Number of tasks that were stopped or skipped because a cancellation was
+    /// requested.
+    pub cancelled: usize,
+    /// Files that failed to copy or verify across all tasks.
+    pub failed_files: FailedFiles,
+    /// Errors that aborted a task, including while computing its file list or
+    /// copying its files.
+    pub copy_errors: Vec<io::Error>,
+    /// Panics reported by task threads.
+    pub thread_panics: Vec<Box<dyn std::any::Any + Send + 'static>>,
 }
 
 /// A single backup/copy task, deserialized from a `tasks.toml` entry.
@@ -61,6 +78,45 @@ pub struct TasksList {
     /// empty config file deserializes cleanly.
     #[serde(default)]
     pub tasks: Vec<Task>,
+}
+
+impl TaskListOutcome {
+    /// Create an empty outcome, ready to record task results.
+    fn new() -> Self {
+        Self {
+            succeeded: 0,
+            failed: 0,
+            cancelled: 0,
+            failed_files: Vec::new(),
+            copy_errors: Vec::new(),
+            thread_panics: Vec::new(),
+        }
+    }
+
+    /// Record the result of one task thread.
+    fn record(&mut self, result: thread::Result<io::Result<TaskOutcome>>) {
+        match result {
+            Ok(Ok(outcome)) => {
+                // The thread finished and the internal logic executed successfully.
+                self.failed_files.extend(outcome.failed_files);
+                if outcome.cancelled {
+                    self.cancelled += 1;
+                } else {
+                    self.succeeded += 1;
+                }
+            }
+            Ok(Err(error)) => {
+                // The thread finished but the internal logic failed.
+                self.copy_errors.push(error);
+                self.failed += 1;
+            }
+            Err(panic) => {
+                // The thread panicked.
+                self.thread_panics.push(panic);
+                self.failed += 1;
+            }
+        }
+    }
 }
 
 impl Task {
@@ -169,22 +225,38 @@ impl Task {
 
         Ok(to_copy)
     }
-    /// Compute the files to copy, then spawn a background thread that copies
-    /// them while reporting progress to a bar registered under `mp`.
+    /// Compute the files to copy and copy them, reporting progress to `bar`.
     ///
-    /// Returns the thread's [`thread::JoinHandle`], which resolves to a
-    /// [`TaskOutcome`] describing the failed files and whether the task was
-    /// cancelled, or an error if a source file cannot be inspected while
-    /// building the list, or while creating a destination directory. When
+    /// Returns a [`TaskOutcome`] describing the failed files and whether the
+    /// task was cancelled, or an error if a source file cannot be inspected
+    /// while building the list, or while creating a destination directory. When
     /// `verify` is enabled, a file that cannot be compared after copying is
     /// also reported as a failed file.
     ///
     /// Copying stops when `cancel` becomes `true`: the file currently being
     /// copied is finished, verification is skipped, and the outcome reports
     /// `cancelled`.
-    fn run(&self, mp: &MultiProgress, cancel: Arc<AtomicBool>) -> io::Result<CopyThreadJoinHandle> {
+    fn run(&self, bar: ProgressBar, cancel: Arc<AtomicBool>) -> io::Result<TaskOutcome> {
+        // Style the bar and show what the task is doing while its file list is
+        // computed. The caller registered `bar`, so abandon it on failure
+        // instead of leaving it displayed as unfinished.
+        bar.set_style(
+            ProgressStyle::with_template(
+                "{prefix} [{elapsed_precise}/{eta}] {bar:40.cyan/blue} {bytes}/{total_bytes} {msg}",
+            )
+            .expect("valid progress bar template"),
+        );
+        bar.set_prefix(self.name.clone());
+        bar.set_message("scanning files to copy...");
+
         // Determine which files to copy.
-        let files_to_copy = self.compute_files_to_copy()?;
+        let files_to_copy = match self.compute_files_to_copy() {
+            Ok(files) => files,
+            Err(error) => {
+                bar.abandon();
+                return Err(error);
+            }
+        };
         if files_to_copy.is_empty() {
             info!(
                 "Task \"{}\": nothing to copy from \"{}\" (destination is up to date)",
@@ -201,117 +273,103 @@ impl Task {
             );
         }
 
-        // Register a progress bar for this task and size it in bytes.
-        let total_bytes: u64 = files_to_copy.iter().map(|(_, size)| *size).sum();
-        let bar = mp.add(ProgressBar::new(total_bytes));
-        bar.set_style(
-            ProgressStyle::with_template(
-                "{prefix} [{elapsed_precise}/{eta}] {bar:40.cyan/blue} {bytes}/{total_bytes} {msg}",
-            )
-            .expect("valid progress bar template"),
-        );
-        bar.set_prefix(self.name.clone());
+        // Size the bar in bytes now that the file list is known.
+        bar.set_length(files_to_copy.iter().map(|(_, size)| *size).sum());
 
-        // Clone `src`, `dst` and the bar so the copy thread can use them.
-        let src = self.src.clone();
-        let dst = self.dst.clone();
-        let verify = self.verify;
-        let bar = bar.clone();
+        // Copy the files that need to be copied, reporting progress to the bar.
+        let mut result = copy_file_list(&self.src, &self.dst, &files_to_copy, &bar, || {
+            cancel.load(Ordering::Relaxed)
+        });
 
-        Ok(thread::spawn(move || {
-            // Copy the files that need to be copied, reporting progress to the bar.
-            let mut result = copy_file_list(&src, &dst, &files_to_copy, &bar, || {
-                cancel.load(Ordering::Relaxed)
-            });
-
-            // Verify the destination files after copying, and retry any that
-            // are missing or differ from their source. A cancelled run skips
-            // verification and does not retry any files.
-            if verify && !files_to_copy.is_empty() && !cancel.load(Ordering::Relaxed) {
-                bar.println(format!("Verifying files in {}...", dst.display()));
-                let mut retry_list: Vec<(PathBuf, u64)> = Vec::new();
-                for (src_path, size) in &files_to_copy {
-                    // Stop verifying once a cancellation was requested.
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let dst_path = dst.join(src_path);
-                    match files_differ(&src.join(src_path), &dst_path) {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            bar.println(format!(
+        // Verify the destination files after copying, and retry any that
+        // are missing or differ from their source. A cancelled run skips
+        // verification and does not retry any files.
+        if self.verify && !files_to_copy.is_empty() && !cancel.load(Ordering::Relaxed) {
+            bar.println(format!("Verifying files in {}...", self.dst.display()));
+            let mut retry_list: Vec<(PathBuf, u64)> = Vec::new();
+            for (src_path, size) in &files_to_copy {
+                // Stop verifying once a cancellation was requested.
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let dst_path = self.dst.join(src_path);
+                match files_differ(&self.src.join(src_path), &dst_path) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        bar.println(format!(
                                 "Verification failed: \"{}\" differs from its copy in \"{}\", adding to the retry list...",
                                 src_path.display(),
-                                dst.display()
+                                self.dst.display()
                             ));
-                            retry_list.push((src_path.clone(), *size));
-                        }
-                        // A missing destination copy means the original copy
-                        // failed, so retry it as well.
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                            bar.println(format!(
+                        retry_list.push((src_path.clone(), *size));
+                    }
+                    // A missing destination copy means the original copy
+                    // failed, so retry it as well.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        bar.println(format!(
                                 "Verification failed: \"{}\" is missing from \"{}\", adding to the retry list...",
                                 src_path.display(),
-                                dst.display()
+                                self.dst.display()
                             ));
-                            retry_list.push((src_path.clone(), *size));
-                        }
-                        // Any other comparison error is reported as a failed
-                        // file, without aborting verification of the rest.
-                        Err(error) => {
-                            warn!(
-                                "Failed to verify \"{}\" against \"{}\": {error}",
-                                src_path.display(),
-                                dst_path.display()
-                            );
-                            if let Ok(failures) = &mut result {
-                                failures.push((src.join(src_path), error.to_string()));
-                            }
-                        }
+                        retry_list.push((src_path.clone(), *size));
                     }
-                }
-                if !retry_list.is_empty() && !cancel.load(Ordering::Relaxed) {
-                    let total_bytes: u64 = retry_list.iter().map(|(_, size)| *size).sum();
-                    bar.set_prefix(format!("Retrying {}", bar.prefix()));
-                    bar.set_position(0);
-                    bar.set_length(total_bytes);
-                    match copy_file_list(&src, &dst, &retry_list, &bar, || {
-                        cancel.load(Ordering::Relaxed)
-                    }) {
-                        Ok(mut retried_failures) => {
-                            if let Ok(failures) = &mut result {
-                                // Retried files are now reported by the retry
-                                // result, so drop their original failure entries.
-                                failures.retain(|(path, _)| {
-                                    !retry_list.iter().any(|(rel, _)| src.join(rel) == *path)
-                                });
-                                failures.append(&mut retried_failures);
-                            }
-                        }
-                        // A retry error (for example, failing to create a
-                        // directory) aborts the task.
-                        Err(error) => {
-                            if result.is_ok() {
-                                result = Err(error);
-                            }
+                    // Any other comparison error is reported as a failed
+                    // file, without aborting verification of the rest.
+                    Err(error) => {
+                        warn!(
+                            "Failed to verify \"{}\" against \"{}\": {error}",
+                            src_path.display(),
+                            dst_path.display()
+                        );
+                        if let Ok(failures) = &mut result {
+                            failures.push((self.src.join(src_path), error.to_string()));
                         }
                     }
                 }
             }
+            if !retry_list.is_empty() && !cancel.load(Ordering::Relaxed) {
+                let total_bytes: u64 = retry_list.iter().map(|(_, size)| *size).sum();
+                bar.set_prefix(format!("Retrying {}", bar.prefix()));
+                bar.set_position(0);
+                bar.set_length(total_bytes);
+                match copy_file_list(&self.src, &self.dst, &retry_list, &bar, || {
+                    cancel.load(Ordering::Relaxed)
+                }) {
+                    Ok(mut retried_failures) => {
+                        if let Ok(failures) = &mut result {
+                            // Retried files are now reported by the retry
+                            // result, so drop their original failure entries.
+                            failures.retain(|(path, _)| {
+                                !retry_list
+                                    .iter()
+                                    .any(|(rel, _)| self.src.join(rel) == *path)
+                            });
+                            failures.append(&mut retried_failures);
+                        }
+                    }
+                    // A retry error (for example, failing to create a
+                    // directory) aborts the task.
+                    Err(error) => {
+                        if result.is_ok() {
+                            result = Err(error);
+                        }
+                    }
+                }
+            }
+        }
 
-            // Mark the bar as abandoned, not completed, when the task was
-            // cancelled so the display does not imply that it finished.
-            let cancelled = cancel.load(Ordering::Relaxed);
-            if cancelled {
-                bar.abandon();
-            } else {
-                bar.finish();
-            }
-            result.map(|failures| TaskOutcome {
-                failures,
-                cancelled,
-            })
-        }))
+        // Mark the bar as abandoned, not completed, when the task was
+        // cancelled so the display does not imply that it finished.
+        let cancelled = cancel.load(Ordering::Relaxed);
+        if cancelled {
+            bar.abandon();
+        } else {
+            bar.finish();
+        }
+        result.map(|failures| TaskOutcome {
+            failed_files: failures,
+            cancelled,
+        })
     }
     /// Perform a dry run of this task, returning the absolute paths of every source.
     fn dry_run(&self) -> io::Result<Vec<PathBuf>> {
@@ -327,77 +385,65 @@ impl Task {
 }
 
 impl TasksList {
-    /// Schedule every task on its own background thread and return the
-    /// [`thread::JoinHandle`]s so the caller can wait for them to finish.
+    /// Schedule every task on its own background thread, wait for them to
+    /// finish, and combine their results into a [`TaskListOutcome`].
     ///
-    /// Returns the scheduled handles, any scheduling errors, and the number of
-    /// tasks that were skipped because cancellation was requested before they
-    /// could start.
-    ///
-    /// Each handle resolves to a [`TaskOutcome`] describing the files that
-    /// failed to copy and whether the task was cancelled. Each task registers
-    /// its own [`ProgressBar`] under `mp`, which the caller uses to render all
-    /// bars together.
+    /// One [`ProgressBar`] is added to `mp` per started task, and the bars for
+    /// all running tasks are rendered together.
     ///
     /// The same `cancel` flag is shared with every task thread; setting it to
     /// `true` makes each running task stop after its current file. Tasks that
-    /// have not started yet are skipped and included in the returned skip
-    /// count.
+    /// have not started yet are skipped and counted in the returned
+    /// [`TaskListOutcome::cancelled`].
     ///
     /// A task whose source or destination directory is missing or is not a
-    /// directory is skipped with a message; any other scheduling failure is
-    /// collected into the returned error list. The remaining tasks still run
-    /// unless a cancellation was requested.
-    pub fn run(
-        &self,
-        mp: &MultiProgress,
-        cancel: Arc<AtomicBool>,
-    ) -> (Vec<CopyThreadJoinHandle>, Vec<io::Error>, usize) {
-        let mut join_handles = Vec::new();
-        let mut errors = Vec::new();
-        let mut skipped_by_cancel = 0usize;
+    /// directory is skipped with a message; errors from planning or copying a
+    /// task are collected into the returned outcome. The remaining tasks still
+    /// run unless a cancellation was requested.
+    pub fn run(&self, mp: &MultiProgress, cancel: Arc<AtomicBool>) -> TaskListOutcome {
+        let mut outcome = TaskListOutcome::new();
 
-        for task in &self.tasks {
-            if cancel.load(Ordering::Relaxed) {
-                skipped_by_cancel += 1;
-                info!(
-                    "Task \"{}\" skipped because a cancellation was requested",
-                    task.name
-                );
-                let _ = mp.println(format!(
-                    "Task \"{}\" skipped because a cancellation was requested",
-                    task.name
-                ));
-                continue;
-            }
+        thread::scope(|scope| {
+            let mut join_handles = Vec::new();
 
-            if task.directories_exist() {
-                info!("Starting task \"{}\"...", task.name);
-                let _ = mp.println(format!("Starting task \"{}\"", task.name));
-                let task_cancel = Arc::clone(&cancel);
-                match task.run(mp, task_cancel) {
-                    Ok(join_handle) => {
-                        info!("Task \"{}\" scheduled on a background thread", task.name);
-                        join_handles.push(join_handle);
-                    }
-                    Err(e) => {
-                        warn!("Task \"{}\" failed to start: {e}", task.name);
-                        errors.push(e);
-                    }
+            for task in &self.tasks {
+                if cancel.load(Ordering::Relaxed) {
+                    outcome.cancelled += 1;
+                    info!(
+                        "Task \"{}\" skipped because a cancellation was requested",
+                        task.name
+                    );
+                    let _ = mp.println(format!(
+                        "Task \"{}\" skipped because a cancellation was requested",
+                        task.name
+                    ));
+                    continue;
                 }
-            } else {
-                info!(
-                    "At least one folder for task \"{}\" is missing or not a directory, skipping...",
-                    task.name
-                );
-                let _ = mp.println(format!(
-                    "At least one folder for task \"{}\" is missing or not a directory, skipping...",
-                    task.name
-                ));
-            }
-        }
 
-        (join_handles, errors, skipped_by_cancel)
+                if task.directories_exist() {
+                    info!("Starting task \"{}\"...", task.name);
+                    let _ = mp.println(format!("Starting task \"{}\"", task.name));
+                    let bar = mp.add(ProgressBar::new(0));
+                    let task_cancel = Arc::clone(&cancel);
+                    join_handles.push(scope.spawn(move || task.run(bar, task_cancel)));
+                } else {
+                    info!(
+                        "At least one folder for task \"{}\" is missing or not a directory, skipping...",
+                        task.name
+                    );
+                    let _ = mp.println(format!(
+                        "At least one folder for task \"{}\" is missing or not a directory, skipping...",
+                        task.name
+                    ));
+                }
+            }
+
+            for handle in join_handles {
+                outcome.record(handle.join());
+            }
+        });
+
+        outcome
     }
     /// Perform a dry run of every task in `self`, printing the results to `out`.
     ///
@@ -513,6 +559,12 @@ mod tests {
     /// A [`MultiProgress`] whose bars never render, keeping test output clean.
     fn hidden_multi_progress() -> MultiProgress {
         MultiProgress::with_draw_target(ProgressDrawTarget::hidden())
+    }
+
+    /// Run `task` on a hidden progress bar.
+    fn run_task(task: &Task, cancel: Arc<AtomicBool>) -> io::Result<TaskOutcome> {
+        let mp = hidden_multi_progress();
+        task.run(mp.add(ProgressBar::new(0)), cancel)
     }
 
     /// A cancellation flag that has not been set.
@@ -703,12 +755,10 @@ mod tests {
         write_file(&src.join("a.txt"), b"hello");
         fs::create_dir_all(&dst).unwrap();
 
-        let mp = hidden_multi_progress();
-        let handle = task("t", &src, &dst).run(&mp, not_cancelled()).unwrap();
-        let outcome = handle.join().unwrap().unwrap();
+        let outcome = run_task(&task("t", &src, &dst), not_cancelled()).unwrap();
 
         assert!(!outcome.cancelled);
-        assert!(outcome.failures.is_empty());
+        assert!(outcome.failed_files.is_empty());
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"hello");
 
         fs::remove_dir_all(&dir).unwrap();
@@ -723,14 +773,10 @@ mod tests {
         write_file(&src.join("sub").join("b.txt"), b"world");
         fs::create_dir_all(&dst).unwrap();
 
-        let mp = hidden_multi_progress();
-        let handle = verified_task("t", &src, &dst)
-            .run(&mp, not_cancelled())
-            .unwrap();
-        let outcome = handle.join().unwrap().unwrap();
+        let outcome = run_task(&verified_task("t", &src, &dst), not_cancelled()).unwrap();
 
         assert!(!outcome.cancelled);
-        assert!(outcome.failures.is_empty());
+        assert!(outcome.failed_files.is_empty());
 
         // Verification runs after the copy and leaves identical files in place.
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"hello");
@@ -747,14 +793,12 @@ mod tests {
         write_file(&src.join("a.txt"), b"hello");
         fs::create_dir_all(&dst).unwrap();
 
-        let mp = hidden_multi_progress();
-        let handle = task("t", &src, &dst).run(&mp, cancelled()).unwrap();
-        let outcome = handle.join().unwrap().unwrap();
+        let outcome = run_task(&task("t", &src, &dst), cancelled()).unwrap();
 
         // The cancellation was observed before the first file, so nothing was
         // copied and no copy failures were reported.
         assert!(outcome.cancelled);
-        assert!(outcome.failures.is_empty());
+        assert!(outcome.failed_files.is_empty());
         assert!(!dst.join("a.txt").exists());
 
         fs::remove_dir_all(&dir).unwrap();
@@ -768,16 +812,12 @@ mod tests {
         write_file(&src.join("a.txt"), b"hello");
         fs::create_dir_all(&dst).unwrap();
 
-        let mp = hidden_multi_progress();
-        let handle = verified_task("t", &src, &dst)
-            .run(&mp, cancelled())
-            .unwrap();
-        let outcome = handle.join().unwrap().unwrap();
+        let outcome = run_task(&verified_task("t", &src, &dst), cancelled()).unwrap();
 
         // Cancellation must not be undone by the verification/retry pass: the
         // un-copied file stays absent and is not reported as a failed file.
         assert!(outcome.cancelled);
-        assert!(outcome.failures.is_empty());
+        assert!(outcome.failed_files.is_empty());
         assert!(!dst.join("a.txt").exists());
 
         fs::remove_dir_all(&dir).unwrap();
@@ -800,14 +840,14 @@ mod tests {
         };
 
         let mp = hidden_multi_progress();
-        let (handles, errors, skipped_by_cancel) = tasks.run(&mp, cancelled());
+        let outcome = tasks.run(&mp, cancelled());
 
         // Tasks that have not started are skipped rather than scheduled, and
         // the caller is told how many were skipped so it can report the run as
         // cancelled.
-        assert!(handles.is_empty());
-        assert!(errors.is_empty());
-        assert_eq!(skipped_by_cancel, 2);
+        assert_eq!(outcome.succeeded, 0);
+        assert_eq!(outcome.failed, 0);
+        assert_eq!(outcome.cancelled, 2);
         assert!(!dst1.join("a.txt").exists());
         assert!(!dst2.join("b.txt").exists());
 
@@ -831,16 +871,14 @@ mod tests {
         };
 
         let mp = hidden_multi_progress();
-        let (handles, errors, skipped_by_cancel) = tasks.run(&mp, not_cancelled());
+        let outcome = tasks.run(&mp, not_cancelled());
 
-        assert!(errors.is_empty());
-        assert_eq!(skipped_by_cancel, 0);
-        assert_eq!(handles.len(), 2);
-        for handle in handles {
-            let outcome = handle.join().unwrap().unwrap();
-            assert!(!outcome.cancelled);
-            assert!(outcome.failures.is_empty());
-        }
+        assert!(outcome.copy_errors.is_empty());
+        assert!(outcome.thread_panics.is_empty());
+        assert_eq!(outcome.cancelled, 0);
+        assert_eq!(outcome.succeeded, 2);
+        assert_eq!(outcome.failed, 0);
+        assert!(outcome.failed_files.is_empty());
 
         assert_eq!(fs::read(dst1.join("a.txt")).unwrap(), b"a");
         assert_eq!(fs::read(dst2.join("b.txt")).unwrap(), b"b");
@@ -858,13 +896,13 @@ mod tests {
         };
 
         let mp = hidden_multi_progress();
-        let (handles, errors, skipped_by_cancel) = tasks.run(&mp, not_cancelled());
+        let outcome = tasks.run(&mp, not_cancelled());
 
         // A task whose source directory is missing is skipped, not reported as
-        // an error, so neither a handle nor a startup error is produced.
-        assert!(handles.is_empty());
-        assert!(errors.is_empty());
-        assert_eq!(skipped_by_cancel, 0);
+        // an error, so nothing is counted as started or failed.
+        assert_eq!(outcome.succeeded, 0);
+        assert_eq!(outcome.failed, 0);
+        assert_eq!(outcome.cancelled, 0);
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -886,19 +924,79 @@ mod tests {
         };
 
         let mp = hidden_multi_progress();
-        let (handles, errors, skipped_by_cancel) = tasks.run(&mp, not_cancelled());
+        let outcome = tasks.run(&mp, not_cancelled());
 
         // The skipped task produces no error, and the remaining task still runs.
-        assert!(errors.is_empty());
-        assert_eq!(skipped_by_cancel, 0);
-        assert_eq!(handles.len(), 1);
-        for handle in handles {
-            handle.join().unwrap().unwrap();
-        }
+        assert_eq!(outcome.cancelled, 0);
+        assert_eq!(outcome.succeeded, 1);
+        assert_eq!(outcome.failed, 0);
+        assert!(outcome.failed_files.is_empty());
 
         assert_eq!(fs::read(good_dst.join("a.txt")).unwrap(), b"a");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tasks_list_run_reports_copy_errors() {
+        let dir = temp_dir("run_list_copy_error");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        write_file(&src.join("sub").join("a.txt"), b"a");
+        fs::create_dir_all(&dst).unwrap();
+        // A regular file where the task needs a directory makes the copy abort
+        // with a task-level error instead of a per-file failure.
+        write_file(&dst.join("sub"), b"not a directory");
+
+        let tasks = TasksList {
+            tasks: vec![task("t", &src, &dst)],
+        };
+
+        let mp = hidden_multi_progress();
+        let outcome = tasks.run(&mp, not_cancelled());
+
+        assert_eq!(outcome.copy_errors.len(), 1);
+        assert!(outcome.thread_panics.is_empty());
+        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.succeeded, 0);
+        assert_eq!(outcome.cancelled, 0);
+        assert!(outcome.failed_files.is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn task_list_outcome_records_task_results() {
+        let mut outcome = TaskListOutcome::new();
+
+        // A completed task counts as succeeded and contributes its failed files.
+        outcome.record(Ok(Ok(TaskOutcome {
+            failed_files: vec![(PathBuf::from("a.txt"), "copy failed".to_string())],
+            cancelled: false,
+        })));
+        assert_eq!(outcome.succeeded, 1);
+        assert_eq!(outcome.failed_files.len(), 1);
+
+        // A cancelled task is counted separately from succeeded and failed.
+        outcome.record(Ok(Ok(TaskOutcome {
+            failed_files: Vec::new(),
+            cancelled: true,
+        })));
+        assert_eq!(outcome.cancelled, 1);
+
+        // A task that returned an error counts as failed and records the error.
+        outcome.record(Ok(Err(io::Error::other("task failed"))));
+        assert_eq!(outcome.copy_errors.len(), 1);
+        assert_eq!(outcome.failed, 1);
+
+        // A task thread that panicked counts as failed and records the panic.
+        let panic: thread::Result<io::Result<TaskOutcome>> = Err(Box::new("thread panicked"));
+        outcome.record(panic);
+        assert_eq!(outcome.thread_panics.len(), 1);
+        assert_eq!(outcome.failed, 2);
+
+        assert_eq!(outcome.succeeded, 1);
+        assert_eq!(outcome.cancelled, 1);
     }
 
     #[test]
