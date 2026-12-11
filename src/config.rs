@@ -888,13 +888,8 @@ mod tests {
 
         let mut list = TasksList::default();
         list.load_from(&config_path).unwrap();
-        list.tasks.push(Task::new(
-            "photos".into(),
-            src.clone(),
-            dst.clone(),
-            true,
-            false,
-        ));
+        list.tasks
+            .push(Task::new("photos".into(), src, dst, true, false));
         list.save_to(&config_path).unwrap();
         list.tasks.remove(0);
         list.save_to(&config_path).unwrap();

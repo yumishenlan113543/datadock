@@ -498,10 +498,9 @@ impl TasksList {
                         let _ = mp.println(format!("Task `{}`: starting...", task.name));
                         let bar = mp.add(ProgressBar::new(0));
                         let task_cancel = Arc::clone(&cancel);
-                        join_handles.push((
-                            task.name.clone(),
-                            scope.spawn(move || task.run(bar, task_cancel)),
-                        ));
+                        let task_name = task.name.as_str();
+                        join_handles
+                            .push((task_name, scope.spawn(move || task.run(bar, task_cancel))));
                     } else {
                         info!(
                             "Task `{}`: at least one folder is missing or not a directory, skipping...",
@@ -516,7 +515,7 @@ impl TasksList {
 
                 // Wait for the whole layer before starting dependent tasks.
                 for (name, handle) in join_handles {
-                    outcome.record(&name, handle.join());
+                    outcome.record(name, handle.join());
                 }
             }
         });
