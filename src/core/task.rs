@@ -388,8 +388,77 @@ impl Task {
 }
 
 impl TasksList {
-    /// Schedule every task on its own background thread, wait for them to
-    /// finish, and combine their results into a [`TaskListOutcome`].
+    /// Group the tasks into layers that can run in parallel.
+    ///
+    /// A task must run after every task whose destination is its source, so
+    /// files copied by the earlier task are available to the later one. Each
+    /// inner vector contains references to tasks with no dependency on one
+    /// another; the outer vector is ordered from the first layer to run to the
+    /// last, so a task's dependencies always appear in an earlier layer.
+    ///
+    /// Tasks keep their configured order within a layer.
+    ///
+    /// Task lists are validated to be acyclic before being saved or loaded. If
+    /// this is called on a cyclic list anyway, the tasks that cannot be ordered
+    /// are returned together in one final layer so none are silently dropped.
+    fn build_running_list(&self) -> Vec<Vec<&Task>> {
+        let task_count = self.tasks.len();
+
+        // Build a dependency graph: an edge from `i` to `j` means task `i`
+        // writes to the directory task `j` reads from, so `i` must run first.
+        let mut indegree = vec![0usize; task_count];
+        let mut dependents = vec![Vec::new(); task_count];
+        for (i, task) in self.tasks.iter().enumerate() {
+            for (j, other) in self.tasks.iter().enumerate() {
+                if i != j && task.dst() == other.src() {
+                    dependents[i].push(j);
+                    indegree[j] += 1;
+                }
+            }
+        }
+
+        let mut running_list = Vec::new();
+        let mut completed = vec![false; task_count];
+        let mut remaining = task_count;
+
+        // Repeatedly take every task whose dependencies have all completed.
+        // Those tasks form one layer and can be run in parallel.
+        while remaining > 0 {
+            let ready: Vec<usize> = (0..task_count)
+                .filter(|&index| !completed[index] && indegree[index] == 0)
+                .collect();
+
+            if ready.is_empty() {
+                // Only a cycle can leave tasks without a ready node.
+                running_list.push(
+                    (0..task_count)
+                        .filter(|&index| !completed[index])
+                        .map(|index| &self.tasks[index])
+                        .collect(),
+                );
+                break;
+            }
+
+            for &index in &ready {
+                completed[index] = true;
+                for &dependent in &dependents[index] {
+                    indegree[dependent] -= 1;
+                }
+            }
+            remaining -= ready.len();
+
+            running_list.push(ready.into_iter().map(|index| &self.tasks[index]).collect());
+        }
+
+        running_list
+    }
+    /// Run the tasks layer by layer, waiting for each layer to finish before
+    /// starting the next one, and combine their results into a
+    /// [`TaskListOutcome`].
+    ///
+    /// The layers come from [`TasksList::build_running_list`], so a task whose
+    /// source is another task's destination runs only after that earlier task
+    /// has finished. Tasks within one layer run in parallel.
     ///
     /// One [`ProgressBar`] is added to `mp` per started task, and the bars for
     /// all running tasks are rendered together.
@@ -407,45 +476,48 @@ impl TasksList {
         let mut outcome = TaskListOutcome::new();
 
         thread::scope(|scope| {
-            let mut join_handles = Vec::new();
+            for layer in self.build_running_list() {
+                let mut join_handles = Vec::new();
 
-            for task in &self.tasks {
-                if cancel.load(Ordering::Relaxed) {
-                    outcome.cancelled += 1;
-                    info!(
-                        "Task `{}`: skipped because a cancellation was requested",
-                        task.name
-                    );
-                    let _ = mp.println(format!(
-                        "Task `{}`: skipped because a cancellation was requested",
-                        task.name
-                    ));
-                    continue;
+                for task in layer {
+                    if cancel.load(Ordering::Relaxed) {
+                        outcome.cancelled += 1;
+                        info!(
+                            "Task `{}`: skipped because a cancellation was requested",
+                            task.name
+                        );
+                        let _ = mp.println(format!(
+                            "Task `{}`: skipped because a cancellation was requested",
+                            task.name
+                        ));
+                        continue;
+                    }
+
+                    if task.directories_exist() {
+                        info!("Task `{}`: starting...", task.name);
+                        let _ = mp.println(format!("Task `{}`: starting...", task.name));
+                        let bar = mp.add(ProgressBar::new(0));
+                        let task_cancel = Arc::clone(&cancel);
+                        join_handles.push((
+                            task.name.clone(),
+                            scope.spawn(move || task.run(bar, task_cancel)),
+                        ));
+                    } else {
+                        info!(
+                            "Task `{}`: at least one folder is missing or not a directory, skipping...",
+                            task.name
+                        );
+                        let _ = mp.println(format!(
+                            "Task `{}`: at least one folder is missing or not a directory, skipping...",
+                            task.name
+                        ));
+                    }
                 }
 
-                if task.directories_exist() {
-                    info!("Task `{}`: starting...", task.name);
-                    let _ = mp.println(format!("Task `{}`: starting...", task.name));
-                    let bar = mp.add(ProgressBar::new(0));
-                    let task_cancel = Arc::clone(&cancel);
-                    join_handles.push((
-                        task.name.clone(),
-                        scope.spawn(move || task.run(bar, task_cancel)),
-                    ));
-                } else {
-                    info!(
-                        "Task `{}`: at least one folder is missing or not a directory, skipping...",
-                        task.name
-                    );
-                    let _ = mp.println(format!(
-                        "Task `{}`: at least one folder is missing or not a directory, skipping...",
-                        task.name
-                    ));
+                // Wait for the whole layer before starting dependent tasks.
+                for (name, handle) in join_handles {
+                    outcome.record(&name, handle.join());
                 }
-            }
-
-            for (name, handle) in join_handles {
-                outcome.record(&name, handle.join());
             }
         });
 
@@ -753,6 +825,109 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Extract the task names from each layer, for concise assertions.
+    fn layer_names<'a>(layers: &[Vec<&'a Task>]) -> Vec<Vec<&'a str>> {
+        layers
+            .iter()
+            .map(|layer| layer.iter().map(|task| task.name()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn build_running_list_returns_no_layers_for_no_tasks() {
+        let list = TasksList::default();
+        assert!(list.build_running_list().is_empty());
+    }
+
+    #[test]
+    fn build_running_list_puts_independent_tasks_in_one_layer() {
+        let dir = temp_dir("build_running_list_independent");
+        let list = TasksList {
+            tasks: vec![
+                task("a", &dir.join("a"), &dir.join("out_a")),
+                task("b", &dir.join("b"), &dir.join("out_b")),
+                task("c", &dir.join("c"), &dir.join("out_c")),
+            ],
+        };
+
+        let layers = list.build_running_list();
+
+        assert_eq!(layer_names(&layers), vec![vec!["a", "b", "c"]]);
+    }
+
+    #[test]
+    fn build_running_list_orders_tasks_by_destination_and_source() {
+        let dir = temp_dir("build_running_list_example");
+        let list = TasksList {
+            tasks: vec![
+                task("a", &dir.join("a"), &dir.join("b")),
+                task("b", &dir.join("c"), &dir.join("d")),
+                task("c", &dir.join("b"), &dir.join("e")),
+            ],
+        };
+
+        let layers = list.build_running_list();
+
+        // `a` and `b` do not depend on each other, while `c` reads the
+        // destination of `a`, so it must run in the next layer.
+        assert_eq!(layer_names(&layers), vec![vec!["a", "b"], vec!["c"]]);
+    }
+
+    #[test]
+    fn build_running_list_orders_a_chain_from_start_to_end() {
+        let dir = temp_dir("build_running_list_chain");
+        let list = TasksList {
+            tasks: vec![
+                task("a", &dir.join("a"), &dir.join("b")),
+                task("b", &dir.join("b"), &dir.join("c")),
+                task("c", &dir.join("c"), &dir.join("d")),
+            ],
+        };
+
+        let layers = list.build_running_list();
+
+        assert_eq!(layer_names(&layers), vec![vec!["a"], vec!["b"], vec!["c"]]);
+    }
+
+    #[test]
+    fn build_running_list_groups_a_diamond_into_parallel_layers() {
+        let dir = temp_dir("build_running_list_diamond");
+        let shared = dir.join("shared");
+        let list = TasksList {
+            tasks: vec![
+                task("a", &dir.join("a"), &shared),
+                task("b", &shared, &dir.join("b")),
+                task("c", &shared, &dir.join("c")),
+                task("d", &dir.join("b"), &dir.join("d")),
+            ],
+        };
+
+        let layers = list.build_running_list();
+
+        // `b` and `c` both read `a`'s destination and can run together; `d`
+        // reads `b`'s destination, so it must wait for both.
+        assert_eq!(
+            layer_names(&layers),
+            vec![vec!["a"], vec!["b", "c"], vec!["d"]]
+        );
+    }
+
+    #[test]
+    fn build_running_list_keeps_tasks_from_a_cycle() {
+        let dir = temp_dir("build_running_list_cycle");
+        let list = TasksList {
+            tasks: vec![
+                task("a", &dir.join("a"), &dir.join("b")),
+                task("b", &dir.join("b"), &dir.join("a")),
+            ],
+        };
+
+        let layers = list.build_running_list();
+
+        // A cycle cannot be ordered, but no task is dropped.
+        assert_eq!(layer_names(&layers), vec![vec!["a", "b"]]);
+    }
+
     #[test]
     fn run_copies_files() {
         let dir = temp_dir("run_copies");
@@ -888,6 +1063,33 @@ mod tests {
 
         assert_eq!(fs::read(dst1.join("a.txt")).unwrap(), b"a");
         assert_eq!(fs::read(dst2.join("b.txt")).unwrap(), b"b");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tasks_list_run_respects_task_dependencies() {
+        let dir = temp_dir("run_list_dependencies");
+        let src = dir.join("src");
+        let middle = dir.join("middle");
+        let dst = dir.join("dst");
+        write_file(&src.join("a.txt"), b"from the first task");
+        fs::create_dir_all(&middle).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        // List the dependent task first to prove that run reorders the layers:
+        // `second` reads `middle`, which only `first` fills.
+        let tasks = TasksList {
+            tasks: vec![task("second", &middle, &dst), task("first", &src, &middle)],
+        };
+
+        let mp = hidden_multi_progress();
+        let outcome = tasks.run(&mp, not_cancelled());
+
+        assert_eq!(outcome.cancelled, 0);
+        assert_eq!(outcome.succeeded, 2);
+        assert_eq!(outcome.failed, 0);
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"from the first task");
 
         fs::remove_dir_all(&dir).unwrap();
     }
