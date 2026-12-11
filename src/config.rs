@@ -250,9 +250,17 @@ impl TasksList {
     }
     /// Validate the current task list, returning an error if any task is invalid.
     fn validate(&self) -> io::Result<()> {
-        // Validate each task individually.
+        // Validate each task individually and reject duplicate names, which
+        // would make progress and result output ambiguous.
+        let mut names = HashSet::new();
         for task in &self.tasks {
             task.validate()?;
+            if !names.insert(task.name()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Duplicate task name \"{}\"", task.name()),
+                ));
+            }
         }
 
         // Canonicalize each path (falling back to the raw path when it does not
@@ -498,6 +506,30 @@ mod tests {
         assert!(t.validate().is_err());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_task_names() {
+        let root = temp_dir("validate_duplicate_task_names");
+        let list = TasksList {
+            tasks: vec![
+                task("photos", &root.join("a"), &root.join("backup").join("a")),
+                task("photos", &root.join("b"), &root.join("backup").join("b")),
+            ],
+        };
+        assert!(list.validate().is_err());
+    }
+
+    #[test]
+    fn validate_accepts_distinct_task_names() {
+        let root = temp_dir("validate_distinct_task_names");
+        let list = TasksList {
+            tasks: vec![
+                task("photos", &root.join("a"), &root.join("backup").join("a")),
+                task("docs", &root.join("b"), &root.join("backup").join("b")),
+            ],
+        };
+        assert!(list.validate().is_ok());
     }
 
     #[test]
