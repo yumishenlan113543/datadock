@@ -8,42 +8,6 @@ use tempfile::NamedTempFile;
 
 use crate::core::task::{Task, TasksList};
 
-/// Return whether the directed graph contains a cycle.
-fn has_cycle<'a>(
-    node: &'a Path, // The current node being visited in the DFS.
-    graph: &HashMap<&'a Path, Vec<&'a Path>>,
-    visited: &mut HashSet<&'a Path>, // Tracks nodes that have been fully processed.
-    rec_stack: &mut HashSet<&'a Path>, // Tracks nodes in the current recursion stack to detect back edges.
-) -> bool {
-    // If the node is already in the recursion stack, we have found a cycle.
-    if rec_stack.contains(node) {
-        return true;
-    }
-
-    // If the node has already been visited and fully processed, skip it.
-    if visited.contains(node) {
-        return false;
-    }
-
-    // Mark the current node as visited and add it to the recursion stack.
-    rec_stack.insert(node);
-
-    // Recursively visit all the neighbors of the current node.
-    if let Some(neighbors) = graph.get(node) {
-        for &neighbor in neighbors {
-            if has_cycle(neighbor, graph, visited, rec_stack) {
-                return true;
-            }
-        }
-    }
-
-    // Remove the node from the recursion stack and mark it as fully processed.
-    rec_stack.remove(node);
-    visited.insert(node);
-
-    false
-}
-
 impl Task {
     /// Validate this task's configuration, returning an error when it is
     /// invalid.
@@ -290,22 +254,70 @@ impl TasksList {
         // recursion stack is cleared between start nodes; `visited` is shared
         // because a fully processed node never needs to be explored again.
         let mut visited: HashSet<&Path> = HashSet::new();
-        let mut rec_stack: HashSet<&Path> = HashSet::new();
+        let mut rec_stack: Vec<&Path> = Vec::new();
         for &start_node in graph.keys() {
             rec_stack.clear();
-            // If a cycle is detected starting from this node, return an error.
-            if has_cycle(start_node, &graph, &mut visited, &mut rec_stack) {
+            // If a cycle is detected, report the full cycle in order.
+            if let Some(cycle) = Self::has_cycle(start_node, &graph, &mut visited, &mut rec_stack) {
+                let mut reported: Vec<String> = cycle
+                    .iter()
+                    .map(|node| node.display().to_string())
+                    .collect();
+                // Close the loop so the report ends where it started.
+                if let Some(first) = reported.first().cloned() {
+                    reported.push(first);
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "Detected a cycle in the task list involving \"{}\"",
-                        start_node.display()
+                        "Detected a cycle in the task list: {}",
+                        reported.join(" -> ")
                     ),
                 ));
             }
         }
 
         Ok(())
+    }
+    /// Return the cycle found by a DFS from `node`, if one exists.
+    ///
+    /// The returned paths follow the directed edges of `graph` in cycle order,
+    /// starting at the node the back edge points to and ending at its
+    /// predecessor (the caller closes the loop when reporting).
+    fn has_cycle<'a>(
+        node: &'a Path, // The current node being visited in the DFS.
+        graph: &HashMap<&'a Path, Vec<&'a Path>>,
+        visited: &mut HashSet<&'a Path>, // Tracks nodes that have been fully processed.
+        rec_stack: &mut Vec<&'a Path>, // The current DFS path, used to detect and report back edges.
+    ) -> Option<Vec<&'a Path>> {
+        // If the node is already on the current path, the path since its first
+        // occurrence is a cycle.
+        if let Some(start) = rec_stack.iter().position(|&on_stack| on_stack == node) {
+            return Some(rec_stack[start..].to_vec());
+        }
+
+        // If the node has already been visited and fully processed, skip it.
+        if visited.contains(node) {
+            return None;
+        }
+
+        // Mark the current node as visited and add it to the recursion stack.
+        rec_stack.push(node);
+
+        // Recursively visit all the neighbors of the current node.
+        if let Some(neighbors) = graph.get(node) {
+            for &neighbor in neighbors {
+                if let Some(cycle) = Self::has_cycle(neighbor, graph, visited, rec_stack) {
+                    return Some(cycle);
+                }
+            }
+        }
+
+        // Remove the node from the recursion stack and mark it as fully processed.
+        rec_stack.pop();
+        visited.insert(node);
+
+        None
     }
     /// Resolve the platform-specific path to the `tasks.toml` config file.
     fn default_config_path() -> io::Result<std::path::PathBuf> {
