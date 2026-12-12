@@ -37,6 +37,7 @@ struct RawTasksList {
     tasks: Vec<RawTask>,
 }
 
+/// [Task]'s serialization storage logic.
 impl Task {
     /// Create a new task from its raw representation ([RawTask]), validating it
     /// before returning.
@@ -55,6 +56,7 @@ impl Task {
     }
 }
 
+/// [TasksList]'s serialization storage logic.
 impl TasksList {
     /// Convert the task list to its on-disk representation ([RawTasksList]).
     fn to_raw(&self) -> RawTasksList {

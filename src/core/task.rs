@@ -119,6 +119,7 @@ impl TaskListOutcome {
     }
 }
 
+/// Public APIs for [`Task`].
 impl Task {
     /// Create a task from its config fields, validating it before returning.
     ///
@@ -160,6 +161,57 @@ impl Task {
     pub fn verify(&self) -> bool {
         self.verify
     }
+}
+
+/// Public APIs for [`TasksList`].
+impl TasksList {
+    /// Return the tasks in the list.
+    pub fn tasks(&self) -> &[Task] {
+        &self.tasks
+    }
+    /// Replace the tasks in the list with `tasks`.
+    ///
+    /// The new list is validated before it is committed. When validation fails,
+    /// the error is returned and the previous tasks are left unchanged.
+    pub fn set_tasks(&mut self, tasks: Vec<Task>) -> io::Result<()> {
+        let candidate = Self { tasks };
+        candidate.validate()?;
+        self.tasks = candidate.tasks;
+        Ok(())
+    }
+    /// Add a task to the list.
+    ///
+    /// The resulting list is validated before the task is kept. When validation
+    /// fails, the error is returned and the task is not added.
+    pub fn add_task(&mut self, task: Task) -> io::Result<()> {
+        self.tasks.push(task);
+        match self.validate() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.tasks.pop();
+                Err(e)
+            }
+        }
+    }
+    /// Remove the task at `index` from the list.
+    ///
+    /// Returns an error when `index` is out of range.
+    pub fn remove_task(&mut self, index: usize) -> io::Result<()> {
+        if index >= self.tasks.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Task index {index} is out of range"),
+            ));
+        }
+        // Removing a task cannot introduce a duplicate name or a cycle, so the
+        // remaining list is still valid.
+        self.tasks.remove(index);
+        Ok(())
+    }
+}
+
+/// Running and validation logic for [`Task`].
+impl Task {
     /// Validate this task's configuration, returning an error when it is
     /// invalid.
     ///
@@ -493,50 +545,8 @@ impl Task {
     }
 }
 
+/// Running and validation logic for [`TasksList`].
 impl TasksList {
-    /// Return the tasks in the list.
-    pub fn tasks(&self) -> &[Task] {
-        &self.tasks
-    }
-    /// Replace the tasks in the list with `tasks`.
-    ///
-    /// The new list is validated before it is committed. When validation fails,
-    /// the error is returned and the previous tasks are left unchanged.
-    pub fn set_tasks(&mut self, tasks: Vec<Task>) -> io::Result<()> {
-        let candidate = Self { tasks };
-        candidate.validate()?;
-        self.tasks = candidate.tasks;
-        Ok(())
-    }
-    /// Add a task to the list.
-    ///
-    /// The resulting list is validated before the task is kept. When validation
-    /// fails, the error is returned and the task is not added.
-    pub fn add_task(&mut self, task: Task) -> io::Result<()> {
-        self.tasks.push(task);
-        match self.validate() {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.tasks.pop();
-                Err(e)
-            }
-        }
-    }
-    /// Remove the task at `index` from the list.
-    ///
-    /// Returns an error when `index` is out of range.
-    pub fn remove_task(&mut self, index: usize) -> io::Result<()> {
-        if index >= self.tasks.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Task index {index} is out of range"),
-            ));
-        }
-        // Removing a task cannot introduce a duplicate name or a cycle, so the
-        // remaining list is still valid.
-        self.tasks.remove(index);
-        Ok(())
-    }
     /// Return the cycle found by a DFS from `node`, if one exists.
     ///
     /// The returned paths follow the directed edges of `graph` in cycle order,
