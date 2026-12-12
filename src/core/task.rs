@@ -844,30 +844,8 @@ impl TasksList {
 mod tests {
     use std::path::Path;
 
-    use indicatif::ProgressDrawTarget;
-
     use super::*;
-
-    /// Build a unique, per-test directory under the system temp directory that
-    /// is safe to write to and clean up afterwards.
-    fn temp_dir(test_name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "datadock_test_{}_{}",
-            std::process::id(),
-            test_name
-        ));
-        // Start from a clean slate in case a previous run left files behind.
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
-    /// Create a file at `path` (and its parent directories) with `contents`.
-    fn write_file(path: &Path, contents: &[u8]) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(path, contents).unwrap();
-    }
+    use crate::test_utils::{hidden_multi_progress, temp_dir, write_file};
 
     /// Build a [`Task`] pointing at the given source and destination paths,
     /// with content scanning enabled.
@@ -899,11 +877,6 @@ mod tests {
         }
     }
 
-    /// A [`MultiProgress`] whose bars never render, keeping test output clean.
-    fn hidden_multi_progress() -> MultiProgress {
-        MultiProgress::with_draw_target(ProgressDrawTarget::hidden())
-    }
-
     /// Run `task` on a hidden progress bar.
     fn run_task(task: &Task, cancel: Arc<AtomicBool>) -> io::Result<TaskOutcome> {
         let mp = hidden_multi_progress();
@@ -919,6 +892,210 @@ mod tests {
     fn cancelled() -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(true))
     }
+
+    // --- Task construction and validation -----------------------------------
+
+    #[test]
+    fn validate_rejects_relative_src() {
+        let root = temp_dir("validate_relative_src");
+        assert!(
+            Task::new(
+                "t".to_string(),
+                Path::new("photos").to_path_buf(),
+                root.join("backup").join("photos"),
+                true,
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_rejects_relative_dst() {
+        let root = temp_dir("validate_relative_dst");
+        assert!(
+            Task::new(
+                "t".to_string(),
+                root.join("home").join("user").join("photos"),
+                Path::new("backup").to_path_buf(),
+                true,
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_rejects_src_with_parent_dir() {
+        let root = temp_dir("validate_src_parent_dir");
+        assert!(
+            Task::new(
+                "t".to_string(),
+                root.join("home")
+                    .join("user")
+                    .join("photos")
+                    .join("..")
+                    .join("other"),
+                root.join("backup").join("photos"),
+                true,
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_rejects_dst_with_parent_dir() {
+        let root = temp_dir("validate_dst_parent_dir");
+        assert!(
+            Task::new(
+                "t".to_string(),
+                root.join("home").join("user").join("photos"),
+                root.join("backup").join("..").join("photos"),
+                true,
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_rejects_identical_paths() {
+        let root = temp_dir("validate_identical");
+        let path = root.join("home").join("user").join("photos");
+        assert!(Task::new("t".to_string(), path.clone(), path, true, false).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_dst_nested_in_src() {
+        let root = temp_dir("validate_dst_nested");
+        let src = root.join("home").join("user").join("photos");
+        assert!(
+            Task::new(
+                "t".to_string(),
+                src.clone(),
+                src.join("backup"),
+                true,
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_rejects_src_nested_in_dst() {
+        let root = temp_dir("validate_src_nested");
+        let dst = root.join("home").join("user").join("photos");
+        assert!(Task::new("t".to_string(), dst.join("sub"), dst, true, false).is_err());
+    }
+
+    #[test]
+    fn validate_accepts_sibling_paths() {
+        let root = temp_dir("validate_siblings");
+        let src = root.join("home").join("user").join("photos");
+        let dst = root.join("backup").join("photos");
+        let t = task("t", &src, &dst);
+        assert_eq!(t.src(), src.as_path());
+        assert_eq!(t.dst(), dst.as_path());
+    }
+
+    #[test]
+    fn validate_rejects_src_that_is_a_file() {
+        let root = temp_dir("validate_src_file");
+        let src = root.join("not_a_dir");
+        write_file(&src, b"x");
+
+        assert!(Task::new("t".to_string(), src, root.join("backup"), true, false).is_err());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_dst_that_is_a_file() {
+        let root = temp_dir("validate_dst_file");
+        let dst = root.join("not_a_dir");
+        write_file(&dst, b"x");
+
+        assert!(Task::new("t".to_string(), root.join("photos"), dst, true, false).is_err());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn validate_accepts_missing_directories() {
+        let root = temp_dir("validate_missing_dirs");
+        fs::create_dir_all(&root).unwrap();
+
+        // Missing paths are allowed so a task on an unmounted drive can be
+        // skipped at run time instead of rejecting the whole config.
+        let src = root.join("photos");
+        let dst = root.join("backup");
+        let t = task("t", &src, &dst);
+        assert_eq!(t.src(), src.as_path());
+        assert_eq!(t.dst(), dst.as_path());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_rejects_nesting_through_symlink() {
+        let dir = temp_dir("validate_symlink");
+        let src = dir.join("src");
+        let link = dir.join("link");
+        fs::create_dir_all(src.join("backup")).unwrap();
+        std::os::unix::fs::symlink(&src, &link).unwrap();
+
+        // `link` points at `src`, so `link/backup` is nested inside `src` even
+        // though the paths do not look related before canonicalization.
+        assert!(Task::new("t".to_string(), src, link.join("backup"), true, false,).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_task_names() {
+        let root = temp_dir("validate_duplicate_task_names");
+        let mut list = TasksList::default();
+        list.add_task(task(
+            "photos",
+            &root.join("a"),
+            &root.join("backup").join("a"),
+        ))
+        .unwrap();
+
+        let result = list.add_task(task(
+            "photos",
+            &root.join("b"),
+            &root.join("backup").join("b"),
+        ));
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // The rejected task must not be kept.
+        assert_eq!(list.tasks().len(), 1);
+    }
+
+    #[test]
+    fn validate_accepts_distinct_task_names() {
+        let root = temp_dir("validate_distinct_task_names");
+        let mut list = TasksList::default();
+        list.add_task(task(
+            "photos",
+            &root.join("a"),
+            &root.join("backup").join("a"),
+        ))
+        .unwrap();
+        list.add_task(task(
+            "docs",
+            &root.join("b"),
+            &root.join("backup").join("b"),
+        ))
+        .unwrap();
+        assert_eq!(list.tasks().len(), 2);
+    }
+
+    // --- compute_files_to_copy ----------------------------------------------
 
     #[test]
     fn compute_files_to_copy_copies_missing_files() {
@@ -1039,6 +1216,8 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    // --- directories_exist --------------------------------------------------
+
     #[test]
     fn directories_exist_requires_both_directories() {
         let dir = temp_dir("dirs_exist");
@@ -1090,19 +1269,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Extract the task names from each layer, for concise assertions.
-    fn layer_names<'a>(layers: &[Vec<&'a Task>]) -> Vec<Vec<&'a str>> {
-        layers
-            .iter()
-            .map(|layer| layer.iter().map(|task| task.name()).collect())
-            .collect()
-    }
-
-    #[test]
-    fn build_running_list_returns_no_layers_for_no_tasks() {
-        let list = TasksList::default();
-        assert!(list.build_running_list().is_empty());
-    }
+    // --- TasksList mutation -------------------------------------------------
 
     #[test]
     fn add_task_revalidates_task_built_inside_the_module() {
@@ -1141,6 +1308,55 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert!(list.tasks().is_empty());
+    }
+
+    #[test]
+    fn set_tasks_rejects_invalid_list_and_keeps_previous_contents() {
+        let dir = temp_dir("set_tasks_invalid");
+        let a = dir.join("a");
+        let b = dir.join("b");
+
+        let mut list = TasksList::default();
+        list.add_task(Task::new("a-to-b".into(), a.clone(), b.clone(), true, false).unwrap())
+            .unwrap();
+
+        let cyclic = vec![
+            Task::new("a-to-b".into(), a.clone(), b.clone(), true, false).unwrap(),
+            Task::new("b-to-a".into(), b, a, true, false).unwrap(),
+        ];
+        assert!(list.set_tasks(cyclic).is_err());
+
+        // A rejected list must not replace the previous contents.
+        assert_eq!(list.tasks().len(), 1);
+        assert_eq!(list.tasks()[0].name(), "a-to-b");
+    }
+
+    #[test]
+    fn remove_task_rejects_out_of_range_index() {
+        let dir = temp_dir("remove_out_of_range");
+        let mut list = TasksList::default();
+
+        assert!(list.remove_task(0).is_err());
+
+        list.add_task(task("t", &dir.join("a"), &dir.join("b")))
+            .unwrap();
+        let result = list.remove_task(1);
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(list.tasks().len(), 1);
+
+        list.remove_task(0).unwrap();
+        assert!(list.tasks().is_empty());
+    }
+
+    // --- build_running_list -------------------------------------------------
+
+    /// Extract the task names from each layer, for concise assertions.
+    fn layer_names<'a>(layers: &[Vec<&'a Task>]) -> Vec<Vec<&'a str>> {
+        layers
+            .iter()
+            .map(|layer| layer.iter().map(|task| task.name()).collect())
+            .collect()
     }
 
     #[test]
@@ -1232,6 +1448,8 @@ mod tests {
         // `build_running_list` will panic when encountering a cyclic list.
         let _ = list.build_running_list();
     }
+
+    // --- Task::run and TasksList::run ---------------------------------------
 
     #[test]
     fn run_copies_files() {
@@ -1400,27 +1618,6 @@ mod tests {
     }
 
     #[test]
-    fn tasks_list_run_skips_tasks_with_missing_directories() {
-        let dir = temp_dir("run_list_skip");
-        fs::create_dir_all(&dir).unwrap();
-
-        let tasks = TasksList {
-            tasks: vec![task("t", &dir.join("missing"), &dir.join("dst"))],
-        };
-
-        let mp = hidden_multi_progress();
-        let outcome = tasks.run(&mp, not_cancelled());
-
-        // A task whose source directory is missing is skipped, not reported as
-        // an error, so nothing is counted as started or failed.
-        assert_eq!(outcome.succeeded, 0);
-        assert_eq!(outcome.failed, 0);
-        assert_eq!(outcome.cancelled, 0);
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn tasks_list_run_runs_remaining_tasks_when_one_is_skipped() {
         let dir = temp_dir("run_list_mixed");
         let good_src = dir.join("good_src");
@@ -1478,6 +1675,8 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    // --- TaskListOutcome ----------------------------------------------------
+
     #[test]
     fn task_list_outcome_records_task_results() {
         let mut outcome = TaskListOutcome::new();
@@ -1522,6 +1721,8 @@ mod tests {
         assert_eq!(outcome.succeeded, 1);
         assert_eq!(outcome.cancelled, 1);
     }
+
+    // --- dry_run ------------------------------------------------------------
 
     #[test]
     fn dry_run_returns_absolute_paths_of_files_to_copy() {

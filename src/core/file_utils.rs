@@ -255,35 +255,10 @@ fn copy_file_stream(src: &Path, dst: &Path, bar: &ProgressBar) -> io::Result<()>
 
 #[cfg(test)]
 mod tests {
-    use indicatif::ProgressDrawTarget;
-
     use super::*;
+    use crate::test_utils::{hidden_bar, temp_dir, write_file};
 
-    /// Build a unique, per-test directory under the system temp directory that
-    /// is safe to write to and clean up afterwards.
-    fn temp_dir(test_name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "datadock_test_{}_{}",
-            std::process::id(),
-            test_name
-        ));
-        // Start from a clean slate in case a previous run left files behind.
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
-    /// Create a file at `path` (and its parent directories) with `contents`.
-    fn write_file(path: &Path, contents: &[u8]) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(path, contents).unwrap();
-    }
-
-    /// A progress bar that never renders, keeping test output clean.
-    fn hidden_bar() -> ProgressBar {
-        ProgressBar::with_draw_target(None, ProgressDrawTarget::hidden())
-    }
+    // --- collect_files ------------------------------------------------------
 
     #[test]
     fn collect_files_returns_empty_for_empty_dir() {
@@ -406,6 +381,8 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    // --- files_differ -------------------------------------------------------
+
     #[test]
     fn files_differ_identical_contents_is_false() {
         let dir = temp_dir("differ_same");
@@ -488,6 +465,8 @@ mod tests {
 
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    // --- copy_file_stream ---------------------------------------------------
 
     #[test]
     fn copy_file_stream_copies_contents() {
@@ -572,6 +551,8 @@ mod tests {
 
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    // --- copy_file_list -----------------------------------------------------
 
     #[test]
     fn copy_file_list_preserves_relative_structure() {
