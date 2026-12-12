@@ -23,8 +23,8 @@ pub struct TaskOutcome {
 pub struct TaskListOutcome {
     /// Number of tasks that finished without a task-level error or cancellation.
     pub succeeded: usize,
-    /// Number of tasks that failed with an error or panic. Cancelled and
-    /// skipped tasks are counted separately in [`Self::cancelled`].
+    /// Number of tasks that failed with an error or panic. Tasks stopped or
+    /// skipped by a cancellation are counted separately in [`Self::cancelled`].
     pub failed: usize,
     /// Number of tasks that were stopped or skipped because a cancellation was
     /// requested.
@@ -316,15 +316,15 @@ impl Task {
     /// Return whether both the source and destination paths exist and are real
     /// directories (not symlinks).
     ///
-    /// [`TasksList::run`] skips a task whose directories are missing (e.g. an
-    /// unmounted removable drive), are not directories, or are symlinks instead
-    /// of scheduling it.
+    /// [`TasksList::run`] and [`TasksList::dry_run`] skip a task whose
+    /// directories are missing (e.g. an unmounted removable drive), are not
+    /// directories, or are symlinks instead of scheduling it.
     fn directories_exist(&self) -> bool {
         fs::symlink_metadata(&self.src).is_ok_and(|metadata| metadata.file_type().is_dir())
             && fs::symlink_metadata(&self.dst).is_ok_and(|metadata| metadata.file_type().is_dir())
     }
     /// Compute the relative paths and byte sizes of every source file that must
-    /// be copied to make `dst` mirror `src`.
+    /// be copied to bring `dst` up to date with `src`.
     ///
     /// A file is copied when it is missing under `dst`, or, when `scan_contents`
     /// is `true`, when its destination copy differs (compared by size, then
@@ -389,10 +389,10 @@ impl Task {
     /// Compute the files to copy and copy them, reporting progress to `bar`.
     ///
     /// Returns a [`TaskOutcome`] describing the failed files and whether the
-    /// task was cancelled, or an error if a source file cannot be inspected
-    /// while building the list, or while creating a destination directory. When
-    /// `verify` is enabled, a file that cannot be compared after copying is
-    /// also reported as a failed file.
+    /// task was cancelled. Returns an error if the copy list cannot be built or
+    /// a copy cannot be set up (for example, when a destination directory
+    /// cannot be created). When `verify` is enabled, a file that cannot be
+    /// compared after copying is reported as a failed file.
     ///
     /// Copying stops when `cancel` becomes `true`: the file currently being
     /// copied is finished, verification is skipped, and the outcome reports
@@ -532,7 +532,8 @@ impl Task {
             cancelled,
         })
     }
-    /// Perform a dry run of this task, returning the absolute paths of every source.
+    /// Perform a dry run of this task, returning the absolute paths of every
+    /// source file that would be copied.
     fn dry_run(&self) -> io::Result<Vec<PathBuf>> {
         // Determine which files to copy.
         let files_to_copy = self.compute_files_to_copy()?;

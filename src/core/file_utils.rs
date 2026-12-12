@@ -8,7 +8,7 @@ use indicatif::ProgressBar;
 use log::{debug, info, warn};
 use tempfile::NamedTempFile;
 
-/// The files that failed to copy, each paired with its error message.
+/// The files that failed to copy or verify, each paired with its error message.
 pub(super) type FailedFiles = Vec<(PathBuf, String)>;
 
 /// Recursively collect every regular file under `root`.
