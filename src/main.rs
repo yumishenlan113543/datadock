@@ -1,5 +1,7 @@
 mod config;
 mod core;
+#[cfg(test)]
+mod test_utils;
 
 use std::io::Write;
 use std::path::PathBuf;

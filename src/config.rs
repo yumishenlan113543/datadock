@@ -175,258 +175,10 @@ impl TasksList {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
+    use crate::test_utils::{temp_dir, toml_path};
 
-    /// Build a unique, per-test temp directory that is safe to write to and
-    /// clean up afterwards.
-    fn temp_dir(test_name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "datadock_test_{}_{}",
-            std::process::id(),
-            test_name
-        ));
-        // Start from a clean slate in case a previous run left files behind.
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
-    /// Render `path` for embedding in a TOML basic string.
-    ///
-    /// Windows paths contain backslashes, which are escape characters in TOML,
-    /// so use forward slashes instead; `PathBuf` accepts them on every
-    /// platform.
-    fn toml_path(path: &std::path::Path) -> String {
-        path.to_string_lossy().replace('\\', "/")
-    }
-
-    /// Create a file at `path` (and its parent directories) with `contents`.
-    fn write_file(path: &std::path::Path, contents: &[u8]) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(path, contents).unwrap();
-    }
-
-    /// Build a validated [`Task`] pointing at the given source and destination
-    /// paths.
-    fn task(name: &str, src: &std::path::Path, dst: &std::path::Path) -> Task {
-        Task::new(
-            name.to_string(),
-            src.to_path_buf(),
-            dst.to_path_buf(),
-            true,
-            false,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn default_has_no_tasks() {
-        let list = TasksList::default();
-        assert!(list.tasks().is_empty());
-    }
-
-    #[test]
-    fn validate_rejects_relative_src() {
-        let root = temp_dir("validate_relative_src");
-        assert!(
-            Task::new(
-                "t".to_string(),
-                Path::new("photos").to_path_buf(),
-                root.join("backup").join("photos"),
-                true,
-                false,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn validate_rejects_relative_dst() {
-        let root = temp_dir("validate_relative_dst");
-        assert!(
-            Task::new(
-                "t".to_string(),
-                root.join("home").join("user").join("photos"),
-                Path::new("backup").to_path_buf(),
-                true,
-                false,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn validate_rejects_src_with_parent_dir() {
-        let root = temp_dir("validate_src_parent_dir");
-        assert!(
-            Task::new(
-                "t".to_string(),
-                root.join("home")
-                    .join("user")
-                    .join("photos")
-                    .join("..")
-                    .join("other"),
-                root.join("backup").join("photos"),
-                true,
-                false,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn validate_rejects_dst_with_parent_dir() {
-        let root = temp_dir("validate_dst_parent_dir");
-        assert!(
-            Task::new(
-                "t".to_string(),
-                root.join("home").join("user").join("photos"),
-                root.join("backup").join("..").join("photos"),
-                true,
-                false,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn validate_rejects_identical_paths() {
-        let root = temp_dir("validate_identical");
-        let path = root.join("home").join("user").join("photos");
-        assert!(Task::new("t".to_string(), path.clone(), path, true, false).is_err());
-    }
-
-    #[test]
-    fn validate_rejects_dst_nested_in_src() {
-        let root = temp_dir("validate_dst_nested");
-        let src = root.join("home").join("user").join("photos");
-        assert!(
-            Task::new(
-                "t".to_string(),
-                src.clone(),
-                src.join("backup"),
-                true,
-                false,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn validate_rejects_src_nested_in_dst() {
-        let root = temp_dir("validate_src_nested");
-        let dst = root.join("home").join("user").join("photos");
-        assert!(Task::new("t".to_string(), dst.join("sub"), dst, true, false).is_err());
-    }
-
-    #[test]
-    fn validate_accepts_sibling_paths() {
-        let root = temp_dir("validate_siblings");
-        let src = root.join("home").join("user").join("photos");
-        let dst = root.join("backup").join("photos");
-        let t = task("t", &src, &dst);
-        assert_eq!(t.src(), src.as_path());
-        assert_eq!(t.dst(), dst.as_path());
-    }
-
-    #[test]
-    fn validate_rejects_src_that_is_a_file() {
-        let root = temp_dir("validate_src_file");
-        let src = root.join("not_a_dir");
-        write_file(&src, b"x");
-
-        assert!(Task::new("t".to_string(), src, root.join("backup"), true, false).is_err());
-
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn validate_rejects_dst_that_is_a_file() {
-        let root = temp_dir("validate_dst_file");
-        let dst = root.join("not_a_dir");
-        write_file(&dst, b"x");
-
-        assert!(Task::new("t".to_string(), root.join("photos"), dst, true, false).is_err());
-
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn validate_accepts_missing_directories() {
-        let root = temp_dir("validate_missing_dirs");
-        fs::create_dir_all(&root).unwrap();
-
-        // Missing paths are allowed so a task on an unmounted drive can be
-        // skipped at run time instead of rejecting the whole config.
-        let src = root.join("photos");
-        let dst = root.join("backup");
-        let t = task("t", &src, &dst);
-        assert_eq!(t.src(), src.as_path());
-        assert_eq!(t.dst(), dst.as_path());
-
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn validate_rejects_nesting_through_symlink() {
-        let dir = temp_dir("validate_symlink");
-        let src = dir.join("src");
-        let link = dir.join("link");
-        fs::create_dir_all(src.join("backup")).unwrap();
-        std::os::unix::fs::symlink(&src, &link).unwrap();
-
-        // `link` points at `src`, so `link/backup` is nested inside `src` even
-        // though the paths do not look related before canonicalization.
-        assert!(Task::new("t".to_string(), src, link.join("backup"), true, false,).is_err());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn validate_rejects_duplicate_task_names() {
-        let root = temp_dir("validate_duplicate_task_names");
-        let mut list = TasksList::default();
-        list.add_task(task(
-            "photos",
-            &root.join("a"),
-            &root.join("backup").join("a"),
-        ))
-        .unwrap();
-
-        let result = list.add_task(task(
-            "photos",
-            &root.join("b"),
-            &root.join("backup").join("b"),
-        ));
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        // The rejected task must not be kept.
-        assert_eq!(list.tasks().len(), 1);
-    }
-
-    #[test]
-    fn validate_accepts_distinct_task_names() {
-        let root = temp_dir("validate_distinct_task_names");
-        let mut list = TasksList::default();
-        list.add_task(task(
-            "photos",
-            &root.join("a"),
-            &root.join("backup").join("a"),
-        ))
-        .unwrap();
-        list.add_task(task(
-            "docs",
-            &root.join("b"),
-            &root.join("backup").join("b"),
-        ))
-        .unwrap();
-        assert_eq!(list.tasks().len(), 2);
-    }
+    // --- Deserialization ----------------------------------------------------
 
     #[test]
     fn deserializes_empty_toml() {
@@ -498,6 +250,8 @@ mod tests {
         assert!(serialized.contains("verify = false"));
     }
 
+    // --- Loading ------------------------------------------------------------
+
     #[test]
     fn load_from_creates_missing_file() {
         let dir = temp_dir("creates_missing_file");
@@ -506,6 +260,7 @@ mod tests {
         let mut list = TasksList::default();
         list.load_from(&config_path).unwrap();
 
+        // Creating the file also creates its missing parent directory.
         assert!(config_path.exists());
         assert!(list.tasks().is_empty());
 
@@ -513,18 +268,41 @@ mod tests {
     }
 
     #[test]
-    fn load_from_creates_parent_directories() {
-        let dir = temp_dir("creates_parent_directories");
-        let config_path = dir.join("nested").join("deep").join("tasks.toml");
+    fn load_from_replaces_previous_contents() {
+        let dir = temp_dir("replaces_previous_contents");
+        let config_path = dir.join("tasks.toml");
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+                [[tasks]]
+                name = "photos"
+                src = "{}"
+                dst = "{}"
+                scan_contents = true
+            "#,
+                toml_path(&dir.join("a")),
+                toml_path(&dir.join("b")),
+            ),
+        )
+        .unwrap();
 
         let mut list = TasksList::default();
         list.load_from(&config_path).unwrap();
+        assert_eq!(list.tasks().len(), 1);
 
-        assert!(config_path.exists());
+        // Overwrite the file with an empty config and reload; the previous
+        // task list must be discarded.
+        fs::write(&config_path, "").unwrap();
+        list.load_from(&config_path).unwrap();
         assert!(list.tasks().is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    // --- Saving -------------------------------------------------------------
 
     #[test]
     fn save_creates_parent_directories_and_round_trips() {
@@ -573,133 +351,6 @@ mod tests {
         let mut reloaded = TasksList::default();
         reloaded.load_from(&config_path).unwrap();
         assert!(reloaded.tasks().is_empty());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn add_task_rejects_duplicate_name_without_writing() {
-        let dir = temp_dir("add_rejects_duplicate");
-        let config_path = dir.join("tasks.toml");
-
-        fs::create_dir_all(&dir).unwrap();
-
-        let mut list = TasksList::default();
-        list.add_task(task(
-            "photos",
-            &dir.join("a"),
-            &dir.join("backup").join("a"),
-        ))
-        .unwrap();
-        list.save_to(&config_path).unwrap();
-        let saved = fs::read_to_string(&config_path).unwrap();
-
-        let result = list.add_task(task(
-            "photos",
-            &dir.join("b"),
-            &dir.join("backup").join("b"),
-        ));
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        // The rejected task must not be kept, so saving again is a no-op.
-        assert_eq!(list.tasks().len(), 1);
-        list.save_to(&config_path).unwrap();
-        assert_eq!(fs::read_to_string(&config_path).unwrap(), saved);
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn load_from_reads_existing_tasks() {
-        let dir = temp_dir("reads_existing_tasks");
-        let config_path = dir.join("tasks.toml");
-
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            &config_path,
-            format!(
-                r#"
-                [[tasks]]
-                name = "photos"
-                src = "{}"
-                dst = "{}"
-                scan_contents = true
-            "#,
-                toml_path(&dir.join("photos")),
-                toml_path(&dir.join("backup").join("photos")),
-            ),
-        )
-        .unwrap();
-
-        let mut list = TasksList::default();
-        list.load_from(&config_path).unwrap();
-
-        assert_eq!(list.tasks().len(), 1);
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn load_from_replaces_previous_contents() {
-        let dir = temp_dir("replaces_previous_contents");
-        let config_path = dir.join("tasks.toml");
-        fs::create_dir_all(&dir).unwrap();
-
-        fs::write(
-            &config_path,
-            format!(
-                r#"
-                [[tasks]]
-                name = "photos"
-                src = "{}"
-                dst = "{}"
-                scan_contents = true
-            "#,
-                toml_path(&dir.join("a")),
-                toml_path(&dir.join("b")),
-            ),
-        )
-        .unwrap();
-
-        let mut list = TasksList::default();
-        list.load_from(&config_path).unwrap();
-        assert_eq!(list.tasks().len(), 1);
-
-        // Overwrite the file with an empty config and reload; the previous
-        // task list must be discarded.
-        fs::write(&config_path, "").unwrap();
-        list.load_from(&config_path).unwrap();
-        assert!(list.tasks().is_empty());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn save_writes_new_task() {
-        let dir = temp_dir("save_new_task");
-        let config_path = dir.join("tasks.toml");
-        let src = dir.join("photos");
-        let dst = dir.join("backup").join("photos");
-
-        let mut list = TasksList::default();
-        list.load_from(&config_path).unwrap();
-        list.add_task(Task::new("photos".into(), src.clone(), dst.clone(), true, false).unwrap())
-            .unwrap();
-        list.save_to(&config_path).unwrap();
-
-        assert_eq!(list.tasks().len(), 1);
-
-        let content = fs::read_to_string(&config_path).unwrap();
-        assert!(content.contains("name = \"photos\""));
-        assert!(content.contains("scan_contents = true"));
-
-        // The written file must remain loadable.
-        let mut reloaded = TasksList::default();
-        reloaded.load_from(&config_path).unwrap();
-        assert_eq!(reloaded.tasks().len(), 1);
-        assert_eq!(reloaded.tasks()[0].src(), src.as_path());
-        assert_eq!(reloaded.tasks()[0].dst(), dst.as_path());
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -829,6 +480,8 @@ mod tests {
 
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    // --- Load validation ----------------------------------------------------
 
     #[test]
     fn load_from_errors_on_invalid_toml() {
@@ -997,6 +650,8 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    // --- Cycles -------------------------------------------------------------
+
     #[test]
     fn load_from_rejects_cycles() {
         let dir = temp_dir("rejects_cycles");
@@ -1144,44 +799,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn set_tasks_rejects_invalid_list_and_keeps_previous_contents() {
-        let dir = temp_dir("set_tasks_invalid");
-        let a = dir.join("a");
-        let b = dir.join("b");
-
-        let mut list = TasksList::default();
-        list.add_task(Task::new("a-to-b".into(), a.clone(), b.clone(), true, false).unwrap())
-            .unwrap();
-
-        let cyclic = vec![
-            Task::new("a-to-b".into(), a.clone(), b.clone(), true, false).unwrap(),
-            Task::new("b-to-a".into(), b, a, true, false).unwrap(),
-        ];
-        assert!(list.set_tasks(cyclic).is_err());
-
-        // A rejected list must not replace the previous contents.
-        assert_eq!(list.tasks().len(), 1);
-        assert_eq!(list.tasks()[0].name(), "a-to-b");
-    }
-
-    #[test]
-    fn remove_task_rejects_out_of_range_index() {
-        let dir = temp_dir("remove_out_of_range");
-        let mut list = TasksList::default();
-
-        assert!(list.remove_task(0).is_err());
-
-        list.add_task(task("t", &dir.join("a"), &dir.join("b")))
-            .unwrap();
-        let result = list.remove_task(1);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(list.tasks().len(), 1);
-
-        list.remove_task(0).unwrap();
-        assert!(list.tasks().is_empty());
-    }
+    // --- Save errors --------------------------------------------------------
 
     #[test]
     fn save_persist_failure_leaves_destination_unchanged() {
