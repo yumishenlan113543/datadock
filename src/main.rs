@@ -91,6 +91,13 @@ enum TaskAction {
     Remove,
 }
 
+/// Log and print an error, then exit with code `1`.
+fn exit_with_error(log_message: &str, console_message: &str, err: impl std::fmt::Display) -> ! {
+    log::error!("{log_message}: {err}");
+    eprintln!("{console_message}: {err}");
+    std::process::exit(1);
+}
+
 /// Add a task to the config file interactively.
 fn add_task_interactively(tasks_list: &mut TasksList) {
     // Ask user for the fields of a new task.
@@ -140,23 +147,22 @@ fn add_task_interactively(tasks_list: &mut TasksList) {
         .unwrap()
     {
         // Add the task directly to the list and persist it.
+        let task = Task::new(name, src, dst, scan_contents, verify)
+            .unwrap_or_else(|e| exit_with_error("Failed to add task", "Error adding task", e));
         tasks_list
-            .tasks
-            .push(Task::new(name, src, dst, scan_contents, verify));
+            .add_task(task)
+            .unwrap_or_else(|e| exit_with_error("Failed to add task", "Error adding task", e));
         if let Err(e) = tasks_list.save() {
-            error!("Failed to add task: {e}");
-            eprintln!("Error adding task: {e}");
-            std::process::exit(1);
-        } else {
-            println!("Task added successfully.");
+            exit_with_error("Failed to add task", "Error adding task", e);
         }
+        println!("Task added successfully.");
     }
 }
 
 /// Remove a task from the config file interactively.
 fn remove_task_interactively(tasks_list: &mut TasksList) {
     // Nothing to remove when no tasks are defined.
-    if tasks_list.tasks.is_empty() {
+    if tasks_list.tasks().is_empty() {
         warn!("No tasks are configured; nothing to remove.");
         println!("No tasks to remove.");
         return;
@@ -164,7 +170,7 @@ fn remove_task_interactively(tasks_list: &mut TasksList) {
 
     // Label each task with its paths so same-named tasks stay distinguishable.
     let items: Vec<String> = tasks_list
-        .tasks
+        .tasks()
         .iter()
         .map(|task| {
             format!(
@@ -192,14 +198,13 @@ fn remove_task_interactively(tasks_list: &mut TasksList) {
         .unwrap()
     {
         // Remove the task directly and persist the updated list.
-        tasks_list.tasks.remove(selection);
+        tasks_list
+            .remove_task(selection)
+            .unwrap_or_else(|e| exit_with_error("Failed to remove task", "Error removing task", e));
         if let Err(e) = tasks_list.save() {
-            error!("Failed to remove task: {e}");
-            eprintln!("Error removing task: {e}");
-            std::process::exit(1);
-        } else {
-            println!("Task removed successfully.");
+            exit_with_error("Failed to remove task", "Error removing task", e);
         }
+        println!("Task removed successfully.");
     }
 }
 
@@ -213,7 +218,7 @@ fn remove_task_interactively(tasks_list: &mut TasksList) {
 /// `130`.
 fn run(tasks_list: &TasksList, dry_run: bool) {
     // Nothing to do when no tasks are defined.
-    if tasks_list.tasks.is_empty() {
+    if tasks_list.tasks().is_empty() {
         warn!("No tasks are configured; nothing to run.");
         println!("No tasks to run.");
         return;
@@ -338,8 +343,8 @@ fn main() {
         eprintln!("Failed to load tasks: {e}");
         std::process::exit(1);
     });
-    info!("Successfully loaded {} task(s)", tasks_list.tasks.len());
-    println!("Successfully loaded {} task(s)", tasks_list.tasks.len());
+    info!("Successfully loaded {} task(s)", tasks_list.tasks().len());
+    println!("Successfully loaded {} task(s)", tasks_list.tasks().len());
 
     // Print a divider.
     print_divider();

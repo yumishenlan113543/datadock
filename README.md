@@ -355,7 +355,7 @@ A file that cannot be parsed as TOML is reported as an error; a completely empty
 
 ### Validation rules
 
-Tasks are validated whenever the list is loaded or saved (including when a task is added or removed):
+Tasks are validated when the config file is loaded and when a task is added (removing a task cannot make the list invalid):
 
 - `src` and `dst` must be absolute paths without `..` components.
 - Any path that already exists must be a directory.

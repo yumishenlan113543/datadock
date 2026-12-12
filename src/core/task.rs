@@ -1,13 +1,13 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use log::{debug, info, warn};
-use serde::{Deserialize, Serialize};
 
 use super::file_utils::{FailedFiles, collect_files, copy_file_list, files_differ};
 
@@ -38,11 +38,12 @@ pub struct TaskListOutcome {
     pub thread_panics: Vec<(String, Box<dyn std::any::Any + Send + 'static>)>,
 }
 
-/// A single backup/copy task, deserialized from a `tasks.toml` entry.
+/// A single backup/copy task.
 ///
+/// A task is built through [`Task::new`], which validates its configuration.
 /// Task behavior (scanning and copying files) lives here in `core::task`;
 /// `config.rs` handles loading and persisting the task list.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub struct Task {
     /// Human-readable name of the task.
     name: String,
@@ -54,30 +55,26 @@ pub struct Task {
     ///
     /// When `true`, files whose contents differ are copied over the destination.
     /// When `false`, only file names are considered, so differing files are left
-    /// untouched. Defaults to `false` when omitted from the config file.
-    #[serde(default)]
+    /// untouched.
     scan_contents: bool,
     /// Whether to verify copied files against their source afterwards.
     ///
     /// When `true`, every file copied in a run is compared with its source
     /// once the copy finishes; files that are missing from the destination or
     /// whose contents differ are copied again. Files that were not copied in
-    /// the run are not verified. Defaults to `false` when omitted from the
-    /// config file.
-    #[serde(default)]
+    /// the run are not verified.
     verify: bool,
 }
 
-/// The parsed top-level contents of the `tasks.toml` config file.
+/// The in-memory task list.
 ///
-/// This models the on-disk structure and schedules the tasks it contains;
-/// creating, loading, and validating the file itself lives in `config.rs`.
-#[derive(Debug, Default, Deserialize, Serialize)]
+/// The list can only be mutated through methods that keep it valid, such as
+/// [`TasksList::add_task`], [`TasksList::remove_task`], and
+/// [`TasksList::set_tasks`]; loading and persisting it lives in `config.rs`.
+#[derive(Debug, Default)]
 pub struct TasksList {
-    /// The tasks defined in the config file. Defaults to an empty list, so an
-    /// empty config file deserializes cleanly.
-    #[serde(default)]
-    pub tasks: Vec<Task>,
+    /// The tasks defined in the config file.
+    tasks: Vec<Task>,
 }
 
 impl TaskListOutcome {
@@ -123,25 +120,25 @@ impl TaskListOutcome {
 }
 
 impl Task {
-    /// Create a task from its config fields.
+    /// Create a task from its config fields, validating it before returning.
     ///
     /// The fields are private so tasks can only be built through this
-    /// constructor from outside `core::task`; call [`Task::validate`] before
-    /// persisting the task.
+    /// constructor from outside `core::task`.
     pub fn new(
         name: String,
         src: PathBuf,
         dst: PathBuf,
         scan_contents: bool,
         verify: bool,
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        let task = Self {
             name,
             src,
             dst,
             scan_contents,
             verify,
-        }
+        };
+        task.validate().map(|()| task)
     }
     /// Return this task's human-readable name.
     pub fn name(&self) -> &str {
@@ -154,6 +151,115 @@ impl Task {
     /// Return this task's destination path.
     pub fn dst(&self) -> &Path {
         &self.dst
+    }
+    /// Return whether content scanning is enabled for this task.
+    pub fn scan_contents(&self) -> bool {
+        self.scan_contents
+    }
+    /// Return whether post-copy verification is enabled for this task.
+    pub fn verify(&self) -> bool {
+        self.verify
+    }
+    /// Validate this task's configuration, returning an error when it is
+    /// invalid.
+    ///
+    /// A task is rejected when either path is relative or contains a `..`
+    /// component, when a path that exists is not a directory, or when the
+    /// source and destination are identical or nested (which would back a
+    /// directory up into itself).
+    fn validate(&self) -> io::Result<()> {
+        let name = self.name();
+        let src = self.src();
+        let dst = self.dst();
+
+        // Reject relative paths, which are ambiguous about the intended root.
+        if !src.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task `{}`: source path \"{}\" must be absolute",
+                    name,
+                    src.display()
+                ),
+            ));
+        }
+        if !dst.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task `{}`: destination path \"{}\" must be absolute",
+                    name,
+                    dst.display()
+                ),
+            ));
+        }
+
+        // Reject `..` components before canonicalizing: a path such as
+        // `/a/b/../c` is ambiguous about which directory is meant.
+        if src.components().any(|c| c == Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task `{}`: source path \"{}\" must not contain \"..\"",
+                    name,
+                    src.display()
+                ),
+            ));
+        }
+        if dst.components().any(|c| c == Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task `{}`: destination path \"{}\" must not contain \"..\"",
+                    name,
+                    dst.display()
+                ),
+            ));
+        }
+
+        // A path that exists but is not a directory can never be a valid
+        // source or destination root. Missing paths are still allowed here:
+        // they may be on an unmounted removable drive, and the task is skipped
+        // at run time instead.
+        if src.exists() && !src.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task `{}`: source path \"{}\" is not a directory",
+                    name,
+                    src.display()
+                ),
+            ));
+        }
+        if dst.exists() && !dst.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task `{}`: destination path \"{}\" is not a directory",
+                    name,
+                    dst.display()
+                ),
+            ));
+        }
+
+        // Resolve symlinks where possible (falling back to the already-absolute
+        // path when it doesn't exist yet) so nesting through a symlink is also
+        // caught.
+        let canonical_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+        let canonical_dst = fs::canonicalize(dst).unwrap_or_else(|_| dst.to_path_buf());
+        if canonical_dst.starts_with(&canonical_src) || canonical_src.starts_with(&canonical_dst) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Task `{}`: source \"{}\" and destination \"{}\" must not be identical or nested",
+                    name,
+                    src.display(),
+                    dst.display()
+                ),
+            ));
+        }
+
+        Ok(())
     }
     /// Return whether both the source and destination paths exist and are real
     /// directories (not symlinks).
@@ -388,6 +494,160 @@ impl Task {
 }
 
 impl TasksList {
+    /// Return the tasks in the list.
+    pub fn tasks(&self) -> &[Task] {
+        &self.tasks
+    }
+    /// Replace the tasks in the list with `tasks`.
+    ///
+    /// The new list is validated before it is committed. When validation fails,
+    /// the error is returned and the previous tasks are left unchanged.
+    pub fn set_tasks(&mut self, tasks: Vec<Task>) -> io::Result<()> {
+        let candidate = Self { tasks };
+        candidate.validate()?;
+        self.tasks = candidate.tasks;
+        Ok(())
+    }
+    /// Add a task to the list.
+    ///
+    /// The resulting list is validated before the task is kept. When validation
+    /// fails, the error is returned and the task is not added.
+    pub fn add_task(&mut self, task: Task) -> io::Result<()> {
+        self.tasks.push(task);
+        match self.validate() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.tasks.pop();
+                Err(e)
+            }
+        }
+    }
+    /// Remove the task at `index` from the list.
+    ///
+    /// Returns an error when `index` is out of range.
+    pub fn remove_task(&mut self, index: usize) -> io::Result<()> {
+        if index >= self.tasks.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Task index {index} is out of range"),
+            ));
+        }
+        // Removing a task cannot introduce a duplicate name or a cycle, so the
+        // remaining list is still valid.
+        self.tasks.remove(index);
+        Ok(())
+    }
+    /// Return the cycle found by a DFS from `node`, if one exists.
+    ///
+    /// The returned paths follow the directed edges of `graph` in cycle order,
+    /// starting at the node the back edge points to and ending at its
+    /// predecessor (the caller closes the loop when reporting).
+    fn has_cycle<'a>(
+        node: &'a Path, // The current node being visited in the DFS.
+        graph: &HashMap<&'a Path, Vec<&'a Path>>,
+        visited: &mut HashSet<&'a Path>, // Tracks nodes that have been fully processed.
+        rec_stack: &mut Vec<&'a Path>, // The current DFS path, used to detect and report back edges.
+    ) -> Option<Vec<&'a Path>> {
+        // If the node is already on the current path, the path since its first
+        // occurrence is a cycle.
+        if let Some(start) = rec_stack.iter().position(|&on_stack| on_stack == node) {
+            return Some(rec_stack[start..].to_vec());
+        }
+
+        // If the node has already been visited and fully processed, skip it.
+        if visited.contains(node) {
+            return None;
+        }
+
+        // Mark the current node as visited and add it to the recursion stack.
+        rec_stack.push(node);
+
+        // Recursively visit all the neighbors of the current node.
+        if let Some(neighbors) = graph.get(node) {
+            for &neighbor in neighbors {
+                if let Some(cycle) = Self::has_cycle(neighbor, graph, visited, rec_stack) {
+                    return Some(cycle);
+                }
+            }
+        }
+
+        // Remove the node from the recursion stack and mark it as fully processed.
+        rec_stack.pop();
+        visited.insert(node);
+
+        None
+    }
+    /// Validate the task list, returning an error when any task or list-level
+    /// constraint is invalid.
+    ///
+    /// Each task is validated first, then the list checks that names are unique
+    /// and that the paths do not form a cycle.
+    fn validate(&self) -> io::Result<()> {
+        // Validate each task individually, then reject duplicate names, which
+        // would make progress and result output ambiguous.
+        let mut names = HashSet::new();
+        for task in &self.tasks {
+            task.validate()?;
+            if !names.insert(task.name()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Duplicate task name \"{}\"", task.name()),
+                ));
+            }
+        }
+
+        // Canonicalize each path (falling back to the raw path when it does not
+        // exist yet) so a cycle introduced through a symlink is also caught,
+        // matching the nesting check in `Task::validate`.
+        let canonical: Vec<(PathBuf, PathBuf)> = self
+            .tasks
+            .iter()
+            .map(|task| {
+                (
+                    fs::canonicalize(task.src()).unwrap_or_else(|_| task.src().to_path_buf()),
+                    fs::canonicalize(task.dst()).unwrap_or_else(|_| task.dst().to_path_buf()),
+                )
+            })
+            .collect();
+
+        // Build a directed graph of task paths, with each task's source pointing
+        // to its destination. A cycle means tasks would copy into each other's
+        // sources.
+        let mut graph: HashMap<&Path, Vec<&Path>> = HashMap::new();
+        for (src, dst) in &canonical {
+            graph.entry(src.as_path()).or_default().push(dst.as_path());
+            graph.entry(dst.as_path()).or_default();
+        }
+
+        // Perform a DFS from each node in the graph to detect cycles. The
+        // recursion stack is cleared between start nodes; `visited` is shared
+        // because a fully processed node never needs to be explored again.
+        let mut visited: HashSet<&Path> = HashSet::new();
+        let mut rec_stack: Vec<&Path> = Vec::new();
+        for &start_node in graph.keys() {
+            rec_stack.clear();
+            // If a cycle is detected, report the full cycle in order.
+            if let Some(cycle) = Self::has_cycle(start_node, &graph, &mut visited, &mut rec_stack) {
+                let mut reported: Vec<String> = cycle
+                    .iter()
+                    .map(|node| node.display().to_string())
+                    .collect();
+                // Close the loop so the report ends where it started.
+                if let Some(first) = reported.first().cloned() {
+                    reported.push(first);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Detected a cycle in the task list: {}",
+                        reported.join(" -> ")
+                    ),
+                ));
+            }
+        }
+
+        Ok(())
+    }
     /// Group the tasks into layers that can run in parallel.
     ///
     /// A task must run after every task whose destination is its source, so
@@ -398,9 +658,9 @@ impl TasksList {
     ///
     /// Tasks keep their configured order within a layer.
     ///
-    /// Task lists are validated to be acyclic before being saved or loaded. If
-    /// this is called on a cyclic list anyway, the tasks that cannot be ordered
-    /// are returned together in one final layer so none are silently dropped.
+    /// The task list is validated to be acyclic before this is called. A cyclic
+    /// list is therefore an invariant violation, and this function panics if it
+    /// ever encounters one.
     fn build_running_list(&self) -> Vec<Vec<&Task>> {
         let task_count = self.tasks.len();
 
@@ -430,13 +690,9 @@ impl TasksList {
 
             if ready.is_empty() {
                 // Only a cycle can leave tasks without a ready node.
-                running_list.push(
-                    (0..task_count)
-                        .filter(|&index| !completed[index])
-                        .map(|index| &self.tasks[index])
-                        .collect(),
-                );
-                break;
+                unreachable!(
+                    "task list is not acyclic; it should have been rejected by TasksList::validate"
+                )
             }
 
             for &index in &ready {
@@ -839,6 +1095,45 @@ mod tests {
     }
 
     #[test]
+    fn add_task_revalidates_task_built_inside_the_module() {
+        let dir = temp_dir("add_task_revalidates");
+        let invalid = Task {
+            name: "relative".to_string(),
+            src: PathBuf::from("relative/photos"),
+            dst: dir.join("backup"),
+            scan_contents: true,
+            verify: false,
+        };
+
+        let mut list = TasksList::default();
+        let result = list.add_task(invalid);
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // A rejected task must not be kept.
+        assert!(list.tasks().is_empty());
+    }
+
+    #[test]
+    fn set_tasks_revalidates_task_built_inside_the_module() {
+        let dir = temp_dir("set_tasks_revalidates");
+        let invalid = Task {
+            name: "relative".to_string(),
+            src: PathBuf::from("relative/photos"),
+            dst: dir.join("backup"),
+            scan_contents: true,
+            verify: false,
+        };
+
+        let mut list = TasksList::default();
+        let result = list.set_tasks(vec![invalid]);
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(list.tasks().is_empty());
+    }
+
+    #[test]
     fn build_running_list_puts_independent_tasks_in_one_layer() {
         let dir = temp_dir("build_running_list_independent");
         let list = TasksList {
@@ -912,7 +1207,10 @@ mod tests {
     }
 
     #[test]
-    fn build_running_list_keeps_tasks_from_a_cycle() {
+    #[should_panic(
+        expected = "task list is not acyclic; it should have been rejected by TasksList::validate"
+    )]
+    fn build_running_list_panics_on_cycle() {
         let dir = temp_dir("build_running_list_cycle");
         let list = TasksList {
             tasks: vec![
@@ -921,10 +1219,8 @@ mod tests {
             ],
         };
 
-        let layers = list.build_running_list();
-
-        // A cycle cannot be ordered, but no task is dropped.
-        assert_eq!(layer_names(&layers), vec![vec!["a", "b"]]);
+        // `build_running_list` will panic when encountering a cyclic list.
+        let _ = list.build_running_list();
     }
 
     #[test]
