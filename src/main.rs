@@ -84,7 +84,7 @@ enum Commands {
     },
 }
 
-/// Configuration actions for `datadock config`.
+/// Actions for `datadock task`.
 #[derive(Subcommand, Debug)]
 enum TaskAction {
     /// Add a task to the config file interactively.
@@ -214,10 +214,9 @@ fn remove_task_interactively(tasks_list: &mut TasksList) {
 /// results to the log file and printing a summary to the console.
 ///
 /// When running tasks (as opposed to a dry run), Ctrl-C requests cooperative
-/// cancellation through a shared flag. The first Ctrl-C lets each running task
-/// finish its current file and then stop; tasks that have not started are
-/// skipped. A second Ctrl-C exits immediately. A cancelled run exits with code
-/// `130`.
+/// cancellation through a shared flag. Each running task finishes its current
+/// file and then stops; tasks that have not started are skipped. Additional
+/// Ctrl-C presses are ignored, and a cancelled run exits with code `130`.
 fn run(tasks_list: &TasksList, dry_run: bool) {
     // Nothing to do when no tasks are defined.
     if tasks_list.tasks().is_empty() {
@@ -241,8 +240,8 @@ fn run(tasks_list: &TasksList, dry_run: bool) {
         }
         false => {
             // Share a cancellation flag between the Ctrl-C handler and the task
-            // threads. The first Ctrl-C requests cancellation; a second one
-            // exits immediately instead of waiting for the current files.
+            // threads. The first Ctrl-C requests cancellation; later signals are
+            // ignored while the running tasks finish.
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_for_signal = Arc::clone(&cancel);
             ctrlc::set_handler(move || {
