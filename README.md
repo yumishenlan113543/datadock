@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/datadock.svg)](https://crates.io/crates/datadock)
 
-`datadock` is a small command-line backup tool written in Rust. It copies files from one or more **source** directories to matching **destination** directories, keeping each destination up to date. Each backup job is a **task**, declared in a single TOML config file and run on its own background thread, with progress in the terminal and detailed logging in a file. It is incremental, ignore-aware, never deletes destination-only files, and writes each file atomically.
+`datadock` is a small command-line backup tool written in Rust. It copies files from one or more **source** directories to matching **destination** directories, keeping each destination up to date. Each backup job is a **task**, declared in a single TOML config file and run in dependency-ordered parallel layers, with progress in the terminal and detailed logging in a file. It is incremental, ignore-aware, supports optional post-copy verification, never deletes destination-only files, and writes each file atomically.
 
 > **Positioning:** `datadock` is for simple file backups (like photos and videos). If you need more advanced options, use a dedicated backup tool.
 
@@ -31,6 +31,7 @@
   - [Field reference](#field-reference)
   - [Validation rules](#validation-rules)
 - [Logging](#logging)
+- [Changelog](#changelog)
 - [License](#license)
 
 ---
@@ -155,7 +156,7 @@ For each task whose `src` and `dst` both exist and are directories, it prints th
 
 ### Exit codes
 
-`datadock` exits with code `0` on success, `1` on failure, and `130` when a run is cancelled with Ctrl-C.
+`datadock` exits with code `0` on success, `1` on failure, `2` on invalid command-line usage, and `130` when a run is cancelled with Ctrl-C.
 
 Exit code `1` is returned when:
 
@@ -166,7 +167,7 @@ Exit code `1` is returned when:
 - any file fails to copy or verify; or
 - a task's scan fails during a dry run.
 
-Tasks skipped because `src` or `dst` is missing do not change the exit code. Cancelled runs exit with `130` (see [Running tasks](#running-tasks)).
+Tasks skipped because `src` or `dst` is missing do not change the exit code. Cancelled runs exit with `130` (see [Running tasks](#running-tasks)). Clap rejects unknown options and invalid subcommands with code `2` before the application starts.
 
 ---
 
@@ -278,6 +279,7 @@ Tasks are validated when the config file is loaded and when a task is added (rem
 - `src` and `dst` must be absolute paths without `..` components.
 - Any path that already exists must be a directory.
 - The two must be distinct, with neither nested inside the other (also checked through symlinks).
+- Task names must be unique.
 - The tasks must not form a cycle, where one task's `dst` overlaps another task's `src` (equal, nested, or containing) and the chain eventually loops back (also checked through symlinks).
 
 Missing directories are allowed—the task is skipped at run time until both exist.
@@ -291,6 +293,12 @@ The log is truncated at the start of each run. The default level is `Info`; set 
 ```sh
 RUST_LOG=debug datadock
 ```
+
+---
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ---
 
