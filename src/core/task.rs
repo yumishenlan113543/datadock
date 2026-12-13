@@ -451,78 +451,8 @@ impl Task {
         // Verify the destination files after copying, and retry any that
         // are missing or differ from their source. A cancelled run skips
         // verification and does not retry any files.
-        if self.verify && !files_to_copy.is_empty() && !cancel.load(Ordering::Relaxed) {
-            bar.println(format!("Verifying files in {}...", self.dst.display()));
-            let mut retry_list: Vec<(PathBuf, u64)> = Vec::new();
-            for (src_path, size) in &files_to_copy {
-                // Stop verifying once a cancellation was requested.
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let dst_path = self.dst.join(src_path);
-                match files_differ(&self.src.join(src_path), &dst_path) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        bar.println(format!(
-                                "Verification failed: \"{}\" differs from its copy in \"{}\", adding to the retry list...",
-                                src_path.display(),
-                                self.dst.display()
-                            ));
-                        retry_list.push((src_path.clone(), *size));
-                    }
-                    // A missing destination copy means the original copy
-                    // failed, so retry it as well.
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        bar.println(format!(
-                                "Verification failed: \"{}\" is missing from \"{}\", adding to the retry list...",
-                                src_path.display(),
-                                self.dst.display()
-                            ));
-                        retry_list.push((src_path.clone(), *size));
-                    }
-                    // Any other comparison error is reported as a failed
-                    // file, without aborting verification of the rest.
-                    Err(error) => {
-                        warn!(
-                            "Failed to verify \"{}\" against \"{}\": {error}",
-                            src_path.display(),
-                            dst_path.display()
-                        );
-                        if let Ok(failures) = &mut result {
-                            failures.push((self.src.join(src_path), error.to_string()));
-                        }
-                    }
-                }
-            }
-            if !retry_list.is_empty() && !cancel.load(Ordering::Relaxed) {
-                let total_bytes: u64 = retry_list.iter().map(|(_, size)| *size).sum();
-                bar.set_prefix(format!("Retrying {}", bar.prefix()));
-                bar.set_position(0);
-                bar.set_length(total_bytes);
-                match copy_file_list(&self.src, &self.dst, &retry_list, &bar, || {
-                    cancel.load(Ordering::Relaxed)
-                }) {
-                    Ok(mut retried_failures) => {
-                        if let Ok(failures) = &mut result {
-                            // Retried files are now reported by the retry
-                            // result, so drop their original failure entries.
-                            failures.retain(|(path, _)| {
-                                !retry_list
-                                    .iter()
-                                    .any(|(rel, _)| self.src.join(rel) == *path)
-                            });
-                            failures.append(&mut retried_failures);
-                        }
-                    }
-                    // A retry error (for example, failing to create a
-                    // directory) aborts the task.
-                    Err(error) => {
-                        if result.is_ok() {
-                            result = Err(error);
-                        }
-                    }
-                }
-            }
+        if self.verify && !files_to_copy.is_empty() {
+            self.verify_and_retry(&files_to_copy, &bar, &cancel, &mut result);
         }
 
         // Mark the bar as abandoned, not completed, when the task was
@@ -537,6 +467,101 @@ impl Task {
             failed_files: failures,
             cancelled,
         })
+    }
+    /// Verify the files copied in a run and retry any that are missing or
+    /// differ from their source.
+    ///
+    /// Verification stops when `cancel` is set, and no retry is attempted after
+    /// a cancellation. A retried file replaces its earlier failure entry when
+    /// the retry succeeds, and appends a new failure when it fails. An error
+    /// while setting up a retry (for example, failing to create a destination
+    /// directory) turns `result` into an error when it is still `Ok`.
+    fn verify_and_retry(
+        &self,
+        files_to_copy: &[(PathBuf, u64)],
+        bar: &ProgressBar,
+        cancel: &AtomicBool,
+        result: &mut io::Result<FailedFiles>,
+    ) {
+        // A cancelled run skips verification and does not retry any files.
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+
+        bar.println(format!("Verifying files in {}...", self.dst.display()));
+        let mut retry_list: Vec<(PathBuf, u64)> = Vec::new();
+        for (src_path, size) in files_to_copy {
+            // Stop verifying once a cancellation was requested.
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let dst_path = self.dst.join(src_path);
+            match files_differ(&self.src.join(src_path), &dst_path) {
+                Ok(false) => {}
+                Ok(true) => {
+                    bar.println(format!(
+                        "Verification failed: \"{}\" differs from its copy in \"{}\", adding to the retry list...",
+                        src_path.display(),
+                        self.dst.display()
+                    ));
+                    retry_list.push((src_path.clone(), *size));
+                }
+                // A missing destination copy means the original copy failed,
+                // so retry it as well.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    bar.println(format!(
+                        "Verification failed: \"{}\" is missing from \"{}\", adding to the retry list...",
+                        src_path.display(),
+                        self.dst.display()
+                    ));
+                    retry_list.push((src_path.clone(), *size));
+                }
+                // Any other comparison error is reported as a failed file,
+                // without aborting verification of the rest.
+                Err(error) => {
+                    warn!(
+                        "Failed to verify \"{}\" against \"{}\": {error}",
+                        src_path.display(),
+                        dst_path.display()
+                    );
+                    if let Ok(failures) = &mut *result {
+                        failures.push((self.src.join(src_path), error.to_string()));
+                    }
+                }
+            }
+        }
+
+        if retry_list.is_empty() || cancel.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let total_bytes: u64 = retry_list.iter().map(|(_, size)| *size).sum();
+        bar.set_prefix(format!("Retrying {}", bar.prefix()));
+        bar.set_position(0);
+        bar.set_length(total_bytes);
+        match copy_file_list(&self.src, &self.dst, &retry_list, bar, || {
+            cancel.load(Ordering::Relaxed)
+        }) {
+            Ok(mut retried_failures) => {
+                if let Ok(failures) = &mut *result {
+                    // Retried files are now reported by the retry result, so
+                    // drop their original failure entries.
+                    failures.retain(|(path, _)| {
+                        !retry_list
+                            .iter()
+                            .any(|(rel, _)| self.src.join(rel) == *path)
+                    });
+                    failures.append(&mut retried_failures);
+                }
+            }
+            // A retry error (for example, failing to create a directory)
+            // aborts the task.
+            Err(error) => {
+                if result.is_ok() {
+                    *result = Err(error);
+                }
+            }
+        }
     }
     /// Perform a dry run of this task, returning the absolute paths of every
     /// source file that would be copied.
@@ -875,7 +900,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::test_utils::{hidden_multi_progress, temp_dir, write_file};
+    use crate::test_utils::{hidden_bar, hidden_multi_progress, temp_dir, write_file};
 
     /// Build a [`Task`] pointing at the given source and destination paths,
     /// with content scanning enabled.
@@ -1707,6 +1732,146 @@ mod tests {
         assert!(outcome.cancelled);
         assert!(outcome.failed_files.is_empty());
         assert!(!dst.join("a.txt").exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --- verify_and_retry ---------------------------------------------------
+
+    /// Run the verification/retry pass directly, starting from `result`.
+    fn verify_and_retry_from(
+        task: &Task,
+        files: &[(PathBuf, u64)],
+        cancel: Arc<AtomicBool>,
+        mut result: io::Result<FailedFiles>,
+    ) -> io::Result<FailedFiles> {
+        let bar = hidden_bar();
+        task.verify_and_retry(files, &bar, &cancel, &mut result);
+        result
+    }
+
+    #[test]
+    fn verify_and_retry_recopies_differing_files() {
+        let dir = temp_dir("verify_retry_differ");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        write_file(&src.join("a.txt"), b"new content");
+        write_file(&dst.join("a.txt"), b"old");
+
+        // Verification finds the differing destination and the retry copy
+        // replaces it with the source contents.
+        let files = vec![(PathBuf::from("a.txt"), 11)];
+        let failures = verify_and_retry_from(
+            &verified_task("t", &src, &dst),
+            &files,
+            not_cancelled(),
+            Ok(Vec::new()),
+        )
+        .unwrap();
+
+        assert!(failures.is_empty());
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"new content");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn verify_and_retry_recopies_missing_files() {
+        let dir = temp_dir("verify_retry_missing");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        write_file(&src.join("a.txt"), b"hello");
+        fs::create_dir_all(&dst).unwrap();
+
+        // A missing destination copy is the other verification failure that
+        // must be retried.
+        let files = vec![(PathBuf::from("a.txt"), 5)];
+        let failures = verify_and_retry_from(
+            &verified_task("t", &src, &dst),
+            &files,
+            not_cancelled(),
+            Ok(Vec::new()),
+        )
+        .unwrap();
+
+        assert!(failures.is_empty());
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"hello");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn verify_and_retry_clears_original_failure_after_successful_retry() {
+        let dir = temp_dir("verify_retry_clear_failure");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        write_file(&src.join("a.txt"), b"new content");
+        write_file(&dst.join("a.txt"), b"old");
+
+        // The original copy was reported as failed, but the verification retry
+        // succeeds; its stale failure entry must be removed.
+        let files = vec![(PathBuf::from("a.txt"), 11)];
+        let failures = verify_and_retry_from(
+            &verified_task("t", &src, &dst),
+            &files,
+            not_cancelled(),
+            Ok(vec![(src.join("a.txt"), "initial copy failed".to_string())]),
+        )
+        .unwrap();
+
+        assert!(failures.is_empty());
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"new content");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn verify_and_retry_reports_failed_retries() {
+        let dir = temp_dir("verify_retry_failed");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        // The source disappeared after the copy list was built, so the retry
+        // cannot succeed and must be reported as a failed file.
+        let files = vec![(PathBuf::from("gone.txt"), 0)];
+        let failures = verify_and_retry_from(
+            &verified_task("t", &src, &dst),
+            &files,
+            not_cancelled(),
+            Ok(Vec::new()),
+        )
+        .unwrap();
+
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, src.join("gone.txt"));
+        assert!(!failures[0].1.is_empty());
+        assert!(!dst.join("gone.txt").exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn verify_and_retry_skips_when_cancelled() {
+        let dir = temp_dir("verify_retry_cancelled");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        write_file(&src.join("a.txt"), b"new content");
+        write_file(&dst.join("a.txt"), b"old");
+
+        let files = vec![(PathBuf::from("a.txt"), 11)];
+        let failures = verify_and_retry_from(
+            &verified_task("t", &src, &dst),
+            &files,
+            cancelled(),
+            Ok(Vec::new()),
+        )
+        .unwrap();
+
+        // Verification is skipped entirely, so the differing file is left as is.
+        assert!(failures.is_empty());
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"old");
 
         fs::remove_dir_all(&dir).unwrap();
     }
