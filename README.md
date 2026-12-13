@@ -108,6 +108,8 @@ On first use, `datadock` creates an empty `tasks.toml` if it does not exist. See
 
 ## Usage
 
+> **TTY required:** `datadock` works normally only in a terminal (TTY). `datadock task add` and `datadock task remove` require an interactive terminal, and progress and status messages may be hidden when output is redirected. Non-TTY use, such as cron jobs or CI pipelines, is not currently supported.
+
 ### Running tasks
 
 ```sh
@@ -217,7 +219,7 @@ Symlinks are **not followed**. A symlink is skipped whether it points to a regul
 
 ### Copy safety
 
-Each file is streamed in fixed-size chunks to a temporary file in the same directory as its destination. The source file's permission bits are copied to the temporary file, which is atomically renamed into place only after it has been written completely. A failed copy therefore never truncates or corrupts an existing destination file. An abrupt termination that kills the process (for example, `SIGKILL`) can leave a temporary file behind because copy threads are not allowed to finish.
+Each file is streamed in fixed-size chunks to a temporary file in the same directory as its destination. The source file's permission bits are copied to the temporary file, which is atomically renamed into place only after it has been written completely. Copying permission bits is only guaranteed to work properly on Unix-like systems; on Windows, file attributes may not be preserved. A failed copy therefore never truncates or corrupts an existing destination file. An abrupt termination that kills the process (for example, `SIGKILL`) can leave a temporary file behind because copy threads are not allowed to finish.
 
 ### Concurrency
 

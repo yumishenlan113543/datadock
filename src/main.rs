@@ -101,34 +101,32 @@ fn exit_with_error(log_message: &str, console_message: &str, err: impl std::fmt:
 }
 
 /// Add a task to the config file interactively.
-fn add_task_interactively(tasks_list: &mut TasksList) {
+///
+/// Returns an error when a prompt cannot be shown or read (for example, when
+/// standard input is not a terminal) or when the task cannot be added or saved.
+fn add_task_interactively(tasks_list: &mut TasksList) -> std::io::Result<()> {
     // Ask user for the fields of a new task.
     let name: String = Input::new()
         .with_prompt("Enter the name of the new task")
-        .interact_text()
-        .unwrap();
+        .interact_text()?;
     let src = PathBuf::from(
         Input::<String>::new()
             .with_prompt("Enter the source directory")
-            .interact_text()
-            .unwrap(),
+            .interact_text()?,
     );
     let dst = PathBuf::from(
         Input::<String>::new()
             .with_prompt("Enter the destination directory")
-            .interact_text()
-            .unwrap(),
+            .interact_text()?,
     );
     let scan_contents: bool = Confirm::new()
         .with_prompt("Scan contents of source directory?")
         .default(false)
-        .interact()
-        .unwrap();
+        .interact()?;
     let verify: bool = Confirm::new()
         .with_prompt("Verify file contents in destination after copying?")
         .default(false)
-        .interact()
-        .unwrap();
+        .interact()?;
 
     // Print a divider before confirming the task addition.
     print_divider();
@@ -145,32 +143,31 @@ fn add_task_interactively(tasks_list: &mut TasksList) {
             if verify { "" } else { "not" }
         ))
         .default(true)
-        .interact()
-        .unwrap()
+        .interact()?
     {
         // Add the task directly to the list and persist it.
-        let task = Task::new(name, src, dst, scan_contents, verify)
-            .unwrap_or_else(|e| exit_with_error("Failed to add task", "Error adding task", e));
-        tasks_list
-            .add_task(task)
-            .unwrap_or_else(|e| exit_with_error("Failed to add task", "Error adding task", e));
-        if let Err(e) = tasks_list.save() {
-            exit_with_error("Failed to add task", "Error adding task", e);
-        }
+        tasks_list.add_task(Task::new(name, src, dst, scan_contents, verify)?)?;
+        tasks_list.save()?;
         println!("Task added successfully.");
     }
+
+    Ok(())
 }
 
 /// Remove a task from the config file interactively.
-fn remove_task_interactively(tasks_list: &mut TasksList) {
+///
+/// Returns an error when a prompt cannot be shown or read (for example, when
+/// standard input is not a terminal) or when the task cannot be removed or
+/// saved.
+fn remove_task_interactively(tasks_list: &mut TasksList) -> std::io::Result<()> {
     // Nothing to remove when no tasks are defined.
     if tasks_list.tasks().is_empty() {
         warn!("No tasks are configured; nothing to remove.");
         println!("No tasks to remove.");
-        return;
+        return Ok(());
     }
 
-    // Label each task with its paths so same-named tasks stay distinguishable.
+    // Label each task with its name and paths.
     let items: Vec<String> = tasks_list
         .tasks()
         .iter()
@@ -189,25 +186,21 @@ fn remove_task_interactively(tasks_list: &mut TasksList) {
         .with_prompt("Select the task to remove")
         .items(&items)
         .default(0)
-        .interact()
-        .unwrap();
+        .interact()?;
 
     // Confirm with the user before removing the task from the list.
     if Confirm::new()
         .with_prompt("Confirm removal of the selected task?")
         .default(false)
-        .interact()
-        .unwrap()
+        .interact()?
     {
         // Remove the task directly and persist the updated list.
-        tasks_list
-            .remove_task(selection)
-            .unwrap_or_else(|e| exit_with_error("Failed to remove task", "Error removing task", e));
-        if let Err(e) = tasks_list.save() {
-            exit_with_error("Failed to remove task", "Error removing task", e);
-        }
+        tasks_list.remove_task(selection)?;
+        tasks_list.save()?;
         println!("Task removed successfully.");
     }
+
+    Ok(())
 }
 
 /// Run the configured tasks or perform a dry run of them, logging progress and
@@ -354,8 +347,11 @@ fn main() {
     match cli.command {
         // Add or remove tasks in the config file.
         Some(Commands::Task { action }) => match action {
-            TaskAction::Add => add_task_interactively(&mut tasks_list),
-            TaskAction::Remove => remove_task_interactively(&mut tasks_list),
+            TaskAction::Add => add_task_interactively(&mut tasks_list)
+                .unwrap_or_else(|e| exit_with_error("Failed to add task", "Error adding task", e)),
+            TaskAction::Remove => remove_task_interactively(&mut tasks_list).unwrap_or_else(|e| {
+                exit_with_error("Failed to remove task", "Error removing task", e)
+            }),
         },
         // Run the configured tasks or perform a dry run of them if there is no subcommand specified.
         None => run(&tasks_list, cli.dry_run),
