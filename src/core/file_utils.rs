@@ -20,9 +20,10 @@ pub(super) type FailedFiles = Vec<(PathBuf, String)>;
 /// a directory, so a link can never pull content in from outside the scanned
 /// tree. Other entry types are skipped too.
 ///
-/// Unreadable entries are logged and skipped, and a missing `root` yields an
-/// empty set rather than an error.
-pub(super) fn collect_files(root: &Path) -> HashSet<PathBuf> {
+/// Unreadable entries are logged, passed to `report` so they can be shown to
+/// the user, and skipped. A missing `root` yields an empty set rather than an
+/// error.
+pub(super) fn collect_files(root: &Path, report: &mut dyn FnMut(String)) -> HashSet<PathBuf> {
     let mut files = HashSet::new();
 
     debug!("Collecting files under \"{}\"", root.display());
@@ -49,8 +50,12 @@ pub(super) fn collect_files(root: &Path) -> HashSet<PathBuf> {
                     files.insert(entry.into_path());
                 }
             }
-            // Log a warning for any entry that cannot be read.
-            Err(error) => warn!("Failed to read entry under \"{}\": {error}", root.display()),
+            // Log and report any entry that cannot be read.
+            Err(error) => {
+                let message = format!("Failed to read entry under \"{}\": {error}", root.display());
+                warn!("{message}");
+                report(message);
+            }
         }
     }
 
@@ -265,7 +270,7 @@ mod tests {
         let dir = temp_dir("collect_empty");
         fs::create_dir_all(&dir).unwrap();
 
-        let files = collect_files(&dir);
+        let files = collect_files(&dir, &mut |_| {});
         assert!(files.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
@@ -278,7 +283,7 @@ mod tests {
         write_file(&dir.join("sub").join("b.txt"), b"b");
         write_file(&dir.join("sub").join("deep").join("c.txt"), b"c");
 
-        let mut files: Vec<PathBuf> = collect_files(&dir).into_iter().collect();
+        let mut files: Vec<PathBuf> = collect_files(&dir, &mut |_| {}).into_iter().collect();
         files.sort();
 
         assert_eq!(
@@ -296,7 +301,7 @@ mod tests {
     #[test]
     fn collect_files_returns_empty_for_missing_root() {
         let dir = temp_dir("collect_missing");
-        assert!(collect_files(&dir).is_empty());
+        assert!(collect_files(&dir, &mut |_| {}).is_empty());
     }
 
     #[test]
@@ -306,7 +311,7 @@ mod tests {
         write_file(&dir.join(".hidden.txt"), b"hidden");
         write_file(&dir.join(".hidden_dir").join("nested.txt"), b"nested");
 
-        let files = collect_files(&dir);
+        let files = collect_files(&dir, &mut |_| {});
         assert_eq!(files.len(), 1);
         assert!(files.contains(&dir.join("visible.txt")));
 
@@ -321,7 +326,7 @@ mod tests {
         write_file(&dir.join("ignored.txt"), b"ignored");
         write_file(&dir.join("ignored_dir").join("nested.txt"), b"nested");
 
-        let files = collect_files(&dir);
+        let files = collect_files(&dir, &mut |_| {});
         assert_eq!(files.len(), 1);
         assert!(files.contains(&dir.join("visible.txt")));
 
@@ -336,7 +341,7 @@ mod tests {
         write_file(&dir.join("visible.txt"), b"visible");
         write_file(&dir.join("ignored.txt"), b"ignored");
 
-        let files = collect_files(&dir);
+        let files = collect_files(&dir, &mut |_| {});
         assert_eq!(files.len(), 1);
         assert!(files.contains(&dir.join("visible.txt")));
 
@@ -353,7 +358,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("real_dir"), dir.join("link_dir")).unwrap();
         std::os::unix::fs::symlink(dir.join("missing.txt"), dir.join("broken_link.txt")).unwrap();
 
-        let files = collect_files(&dir);
+        let files = collect_files(&dir, &mut |_| {});
         assert_eq!(files.len(), 2);
         assert!(files.contains(&dir.join("real.txt")));
         assert!(files.contains(&dir.join("real_dir").join("nested.txt")));
@@ -375,10 +380,37 @@ mod tests {
         let root = dir.join("link");
         std::os::unix::fs::symlink(dir.join("real"), &root).unwrap();
 
-        let files = collect_files(&root);
+        let files = collect_files(&root, &mut |_| {});
         assert!(files.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_files_reports_unreadable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("collect_unreadable");
+        let locked = dir.join("locked");
+        write_file(&locked.join("nested.txt"), b"nested");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Root and some filesystems ignore the permission, so only assert when
+        // the directory really cannot be read.
+        let unreadable = fs::read_dir(&locked).is_err();
+
+        let mut reported = Vec::new();
+        let files = collect_files(&dir, &mut |message| reported.push(message));
+
+        // Restore access so the test directory can be removed.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        if unreadable {
+            assert!(files.is_empty());
+            assert!(reported.iter().any(|message| message.contains("locked")));
+        }
     }
 
     // --- files_differ -------------------------------------------------------

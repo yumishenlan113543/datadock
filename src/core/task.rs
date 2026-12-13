@@ -332,13 +332,16 @@ impl Task {
     /// entry is a `(relative path, size in bytes)` pair.
     ///
     /// Files are discovered with [`collect_files`], so hidden and ignored files
-    /// are not considered. A missing `src` or `dst` contributes an empty set
-    /// rather than an error.
-    fn compute_files_to_copy(&self) -> io::Result<Vec<(PathBuf, u64)>> {
+    /// are not considered. Entries that cannot be read are passed to `report`.
+    /// A missing `src` or `dst` contributes an empty set rather than an error.
+    fn compute_files_to_copy(
+        &self,
+        report: &mut dyn FnMut(String),
+    ) -> io::Result<Vec<(PathBuf, u64)>> {
         info!("Task `{}`: computing files to copy...", self.name);
 
-        let src_files = collect_files(&self.src);
-        let dst_files = collect_files(&self.dst);
+        let src_files = collect_files(&self.src, report);
+        let dst_files = collect_files(&self.dst, report);
 
         let mut to_copy = Vec::new();
         for src_path in src_files {
@@ -410,8 +413,11 @@ impl Task {
         bar.set_prefix(self.name.clone());
         bar.set_message("scanning files to copy...");
 
-        // Determine which files to copy.
-        let files_to_copy = match self.compute_files_to_copy() {
+        // Determine which files to copy, reporting any unreadable entries above
+        // the progress bar.
+        let files_to_copy = match self.compute_files_to_copy(&mut |message| {
+            bar.println(message);
+        }) {
             Ok(files) => files,
             Err(error) => {
                 bar.abandon();
@@ -534,9 +540,11 @@ impl Task {
     }
     /// Perform a dry run of this task, returning the absolute paths of every
     /// source file that would be copied.
-    fn dry_run(&self) -> io::Result<Vec<PathBuf>> {
+    ///
+    /// Entries that cannot be read while scanning are passed to `report`.
+    fn dry_run(&self, report: &mut dyn FnMut(String)) -> io::Result<Vec<PathBuf>> {
         // Determine which files to copy.
-        let files_to_copy = self.compute_files_to_copy()?;
+        let files_to_copy = self.compute_files_to_copy(report)?;
         let paths: Vec<PathBuf> = files_to_copy
             .into_iter()
             .map(|(path, _size)| self.src.join(path))
@@ -819,7 +827,9 @@ impl TasksList {
             if task.directories_exist() {
                 info!("Task `{}`: dry run...", task.name);
                 writeln!(out, "Task `{}`: dry run...", task.name).unwrap();
-                match task.dry_run() {
+                match task.dry_run(&mut |message| {
+                    writeln!(out, "Task `{}`: {message}", task.name).unwrap();
+                }) {
                     Ok(paths) => {
                         info!(
                             "Task `{}`: dry run found {} file(s) to copy",
@@ -1190,7 +1200,9 @@ mod tests {
         write_file(&src.join("a.txt"), b"a");
         fs::create_dir_all(&dst).unwrap();
 
-        let to_copy = task("t", &src, &dst).compute_files_to_copy().unwrap();
+        let to_copy = task("t", &src, &dst)
+            .compute_files_to_copy(&mut |_| {})
+            .unwrap();
 
         assert_eq!(to_copy, vec![(PathBuf::from("a.txt"), 1)]);
 
@@ -1207,7 +1219,9 @@ mod tests {
         write_file(&src.join("same.txt"), b"identical");
         write_file(&dst.join("same.txt"), b"identical");
 
-        let to_copy = task("t", &src, &dst).compute_files_to_copy().unwrap();
+        let to_copy = task("t", &src, &dst)
+            .compute_files_to_copy(&mut |_| {})
+            .unwrap();
 
         assert_eq!(to_copy, vec![(PathBuf::from("changed.txt"), 11)]);
 
@@ -1226,7 +1240,7 @@ mod tests {
         write_file(&dst.join("same.txt"), b"identical");
 
         let to_copy = task_with_scan_contents("t", &src, &dst, false)
-            .compute_files_to_copy()
+            .compute_files_to_copy(&mut |_| {})
             .unwrap();
 
         // With content scanning disabled, only the missing file is copied; the
@@ -1245,7 +1259,9 @@ mod tests {
         write_file(&dst.join("a.txt"), b"a");
         write_file(&dst.join("extra.txt"), b"extra");
 
-        let to_copy = task("t", &src, &dst).compute_files_to_copy().unwrap();
+        let to_copy = task("t", &src, &dst)
+            .compute_files_to_copy(&mut |_| {})
+            .unwrap();
 
         assert!(to_copy.is_empty());
 
@@ -1259,7 +1275,7 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
 
         let to_copy = task("t", &dir.join("src"), &dst)
-            .compute_files_to_copy()
+            .compute_files_to_copy(&mut |_| {})
             .unwrap();
         assert!(to_copy.is_empty());
 
@@ -1276,7 +1292,7 @@ mod tests {
         // treated as missing (tasks are not run at all unless both directories
         // exist; see `directories_exist`).
         let to_copy = task("t", &src, &dir.join("dst"))
-            .compute_files_to_copy()
+            .compute_files_to_copy(&mut |_| {})
             .unwrap();
         assert_eq!(to_copy, vec![(PathBuf::from("a.txt"), 1)]);
 
@@ -1294,7 +1310,9 @@ mod tests {
         write_file(&src.join(".hidden.txt"), b"hidden");
         fs::create_dir_all(&dst).unwrap();
 
-        let to_copy = task("t", &src, &dst).compute_files_to_copy().unwrap();
+        let to_copy = task("t", &src, &dst)
+            .compute_files_to_copy(&mut |_| {})
+            .unwrap();
 
         assert_eq!(to_copy, vec![(PathBuf::from("visible.txt"), 7)]);
 
@@ -1900,7 +1918,7 @@ mod tests {
         write_file(&dst.join("same.txt"), b"same");
         write_file(&dst.join("extra.txt"), b"extra");
 
-        let paths = task("t", &src, &dst).dry_run().unwrap();
+        let paths = task("t", &src, &dst).dry_run(&mut |_| {}).unwrap();
 
         // Only files that would be copied are reported, as absolute source
         // paths. Files that are already up to date and destination-only files
@@ -1923,12 +1941,12 @@ mod tests {
         // With content scanning disabled, the differing file is left alone, so
         // there is nothing for the dry run to report.
         let paths = task_with_scan_contents("t", &src, &dst, false)
-            .dry_run()
+            .dry_run(&mut |_| {})
             .unwrap();
         assert!(paths.is_empty());
 
         // With content scanning enabled, the differing file is reported.
-        let paths = task("t", &src, &dst).dry_run().unwrap();
+        let paths = task("t", &src, &dst).dry_run(&mut |_| {}).unwrap();
         assert_eq!(paths, vec![src.join("changed.txt")]);
 
         fs::remove_dir_all(&dir).unwrap();
