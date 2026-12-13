@@ -221,7 +221,7 @@ Each file is streamed in fixed-size chunks to a temporary file in the same direc
 
 ### Concurrency
 
-Tasks are grouped into dependency-ordered layers: a task whose `src` is another task's `dst` runs only after that earlier task finishes, while tasks within a layer run in parallel on their own background threads. Each thread scans its source and destination, computes its copy list, and copies its files; progress bars for all running tasks are rendered together. A failure in one task does not prevent the others from running. Cancellation is cooperative: Ctrl-C sets a shared flag that every task checks before starting each file (see [Running tasks](#running-tasks)).
+Tasks are grouped into dependency-ordered layers: a task whose `src` is another task's `dst`, is nested inside it, or contains it runs only after that earlier task finishes, while tasks within a layer run in parallel on their own background threads. Each thread scans its source and destination, computes its copy list, and copies its files; progress bars for all running tasks are rendered together. A failure in one task does not prevent the others from running. Cancellation is cooperative: Ctrl-C sets a shared flag that every task checks before starting each file (see [Running tasks](#running-tasks)).
 
 ---
 
@@ -276,7 +276,7 @@ Tasks are validated when the config file is loaded and when a task is added (rem
 - `src` and `dst` must be absolute paths without `..` components.
 - Any path that already exists must be a directory.
 - The two must be distinct, with neither nested inside the other (also checked through symlinks).
-- The tasks must not form a cycle, where one task's `dst` is another task's `src` and the chain eventually loops back (also checked through symlinks).
+- The tasks must not form a cycle, where one task's `dst` overlaps another task's `src` (equal, nested, or containing) and the chain eventually loops back (also checked through symlinks).
 
 Missing directories are allowed—the task is skipped at run time until both exist.
 

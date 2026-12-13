@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -548,43 +548,79 @@ impl Task {
 
 /// Running and validation logic for [`TasksList`].
 impl TasksList {
-    /// Return the cycle found by a DFS from `node`, if one exists.
+    /// Return each task's source and destination with symlinks resolved where
+    /// possible, falling back to the already-absolute path when it does not
+    /// exist yet.
     ///
-    /// The returned paths follow the directed edges of `graph` in cycle order,
-    /// starting at the node the back edge points to and ending at its
+    /// Used by both cycle validation and dependency layering so they agree on
+    /// when two paths refer to the same directory.
+    fn canonical_paths(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.tasks
+            .iter()
+            .map(|task| {
+                (
+                    fs::canonicalize(task.src()).unwrap_or_else(|_| task.src().to_path_buf()),
+                    fs::canonicalize(task.dst()).unwrap_or_else(|_| task.dst().to_path_buf()),
+                )
+            })
+            .collect()
+    }
+    /// Return the task dependency graph.
+    ///
+    /// `dependents[i]` lists every task that must wait for task `i` because
+    /// task `i` writes into a directory the other task reads from. Nested
+    /// directories count too: a source inside a destination, or a destination
+    /// inside a source, creates a dependency in the appropriate direction.
+    fn task_dependencies(&self) -> Vec<Vec<usize>> {
+        let canonical = self.canonical_paths();
+        let mut dependents = vec![Vec::new(); canonical.len()];
+        for (i, (_src, dst)) in canonical.iter().enumerate() {
+            for (j, (other_src, _dst)) in canonical.iter().enumerate() {
+                // The directories are equal, or one is nested inside the other.
+                if i != j && (dst.starts_with(other_src) || other_src.starts_with(dst)) {
+                    dependents[i].push(j);
+                }
+            }
+        }
+        dependents
+    }
+    /// Return the dependency cycle found by a DFS from `node`, if one exists.
+    ///
+    /// The returned indices follow the directed edges of `dependents` in cycle
+    /// order, starting at the task the back edge points to and ending at its
     /// predecessor (the caller closes the loop when reporting).
-    fn has_cycle<'a>(
-        node: &'a Path, // The current node being visited in the DFS.
-        graph: &HashMap<&'a Path, Vec<&'a Path>>,
-        visited: &mut HashSet<&'a Path>, // Tracks nodes that have been fully processed.
-        rec_stack: &mut Vec<&'a Path>, // The current DFS path, used to detect and report back edges.
-    ) -> Option<Vec<&'a Path>> {
-        // If the node is already on the current path, the path since its first
-        // occurrence is a cycle.
+    fn find_dependency_cycle(
+        node: usize,
+        dependents: &[Vec<usize>],
+        visited: &mut [bool],
+        rec_stack: &mut Vec<usize>,
+    ) -> Option<Vec<usize>> {
+        // If the node is already on the current path, the tasks since its first
+        // occurrence form a cycle.
         if let Some(start) = rec_stack.iter().position(|&on_stack| on_stack == node) {
             return Some(rec_stack[start..].to_vec());
         }
 
         // If the node has already been visited and fully processed, skip it.
-        if visited.contains(node) {
+        if visited[node] {
             return None;
         }
 
         // Mark the current node as visited and add it to the recursion stack.
         rec_stack.push(node);
 
-        // Recursively visit all the neighbors of the current node.
-        if let Some(neighbors) = graph.get(node) {
-            for &neighbor in neighbors {
-                if let Some(cycle) = Self::has_cycle(neighbor, graph, visited, rec_stack) {
-                    return Some(cycle);
-                }
+        // Recursively visit all the dependents of the current node.
+        for &dependent in &dependents[node] {
+            if let Some(cycle) =
+                Self::find_dependency_cycle(dependent, dependents, visited, rec_stack)
+            {
+                return Some(cycle);
             }
         }
 
         // Remove the node from the recursion stack and mark it as fully processed.
         rec_stack.pop();
-        visited.insert(node);
+        visited[node] = true;
 
         None
     }
@@ -607,44 +643,28 @@ impl TasksList {
             }
         }
 
-        // Canonicalize each path (falling back to the raw path when it does not
-        // exist yet) so a cycle introduced through a symlink is also caught,
-        // matching the nesting check in `Task::validate`.
-        let canonical: Vec<(PathBuf, PathBuf)> = self
-            .tasks
-            .iter()
-            .map(|task| {
-                (
-                    fs::canonicalize(task.src()).unwrap_or_else(|_| task.src().to_path_buf()),
-                    fs::canonicalize(task.dst()).unwrap_or_else(|_| task.dst().to_path_buf()),
-                )
-            })
-            .collect();
+        // Reject cycles in the same dependency graph used for scheduling. This
+        // also catches cycles formed through symlinks or nested directories,
+        // which would otherwise leave tasks unorderable.
+        let dependents = self.task_dependencies();
 
-        // Build a directed graph of task paths, with each task's source pointing
-        // to its destination. A cycle means tasks would copy into each other's
-        // sources.
-        let mut graph: HashMap<&Path, Vec<&Path>> = HashMap::new();
-        for (src, dst) in &canonical {
-            graph.entry(src.as_path()).or_default().push(dst.as_path());
-            graph.entry(dst.as_path()).or_default();
-        }
-
-        // Perform a DFS from each node in the graph to detect cycles. The
-        // recursion stack is cleared between start nodes; `visited` is shared
-        // because a fully processed node never needs to be explored again.
-        let mut visited: HashSet<&Path> = HashSet::new();
-        let mut rec_stack: Vec<&Path> = Vec::new();
-        for &start_node in graph.keys() {
+        // Perform a DFS from each task to detect cycles. The recursion stack is
+        // cleared between start nodes; `visited` is shared because a fully
+        // processed task never needs to be explored again.
+        let mut visited = vec![false; dependents.len()];
+        let mut rec_stack: Vec<usize> = Vec::new();
+        for start in 0..dependents.len() {
             rec_stack.clear();
             // If a cycle is detected, report the full cycle in order.
-            if let Some(cycle) = Self::has_cycle(start_node, &graph, &mut visited, &mut rec_stack) {
-                let mut reported: Vec<String> = cycle
+            if let Some(cycle) =
+                Self::find_dependency_cycle(start, &dependents, &mut visited, &mut rec_stack)
+            {
+                let mut reported: Vec<&str> = cycle
                     .iter()
-                    .map(|node| node.display().to_string())
+                    .map(|&index| self.tasks[index].name())
                     .collect();
                 // Close the loop so the report ends where it started.
-                if let Some(first) = reported.first().cloned() {
+                if let Some(first) = reported.first().copied() {
                     reported.push(first);
                 }
                 return Err(io::Error::new(
@@ -661,11 +681,12 @@ impl TasksList {
     }
     /// Group the tasks into layers that can run in parallel.
     ///
-    /// A task must run after every task whose destination is its source, so
-    /// files copied by the earlier task are available to the later one. Each
-    /// inner vector contains references to tasks with no dependency on one
-    /// another; the outer vector is ordered from the first layer to run to the
-    /// last, so a task's dependencies always appear in an earlier layer.
+    /// A task must run after every task that writes into a directory it reads
+    /// from, including nested directories, so files copied by the earlier task
+    /// are available to the later one. Each inner vector contains references to
+    /// tasks with no dependency on one another; the outer vector is ordered
+    /// from the first layer to run to the last, so a task's dependencies always
+    /// appear in an earlier layer.
     ///
     /// Tasks keep their configured order within a layer.
     ///
@@ -675,16 +696,14 @@ impl TasksList {
     fn build_running_list(&self) -> Vec<Vec<&Task>> {
         let task_count = self.tasks.len();
 
-        // Build a dependency graph: an edge from `i` to `j` means task `i`
-        // writes to the directory task `j` reads from, so `i` must run first.
+        // Get the same dependency graph used by validation: an edge from `i`
+        // to `j` means task `i` writes into a directory task `j` reads from,
+        // so `i` must run first.
+        let dependents = self.task_dependencies();
         let mut indegree = vec![0usize; task_count];
-        let mut dependents = vec![Vec::new(); task_count];
-        for (i, task) in self.tasks.iter().enumerate() {
-            for (j, other) in self.tasks.iter().enumerate() {
-                if i != j && task.dst() == other.src() {
-                    dependents[i].push(j);
-                    indegree[j] += 1;
-                }
+        for dependent_list in &dependents {
+            for &dependent in dependent_list {
+                indegree[dependent] += 1;
             }
         }
 
@@ -1052,6 +1071,71 @@ mod tests {
         assert!(Task::new("t".to_string(), src, link.join("backup"), true, false,).is_err());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_accepts_nested_task_chain() {
+        let root = temp_dir("validate_nested_chain");
+        let mut list = TasksList::default();
+        list.add_task(
+            Task::new(
+                "producer".to_string(),
+                root.join("src"),
+                root.join("backup"),
+                true,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        list.add_task(
+            Task::new(
+                "consumer".to_string(),
+                root.join("backup").join("photos"),
+                root.join("archive"),
+                true,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // A nested read is a valid acyclic dependency.
+        assert_eq!(list.tasks().len(), 2);
+    }
+
+    #[test]
+    fn validate_rejects_nested_dependency_cycle() {
+        let root = temp_dir("validate_nested_cycle");
+        let mut list = TasksList::default();
+        list.add_task(
+            Task::new(
+                "a-to-b".to_string(),
+                root.join("a"),
+                root.join("b"),
+                true,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // The first task writes into the second task's source, while the
+        // second writes into the first task's source.
+        let result = list.add_task(
+            Task::new(
+                "b-sub-to-a-sub".to_string(),
+                root.join("b").join("sub"),
+                root.join("a").join("sub"),
+                true,
+                false,
+            )
+            .unwrap(),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(list.tasks().len(), 1);
     }
 
     #[test]
@@ -1430,6 +1514,87 @@ mod tests {
         assert_eq!(
             layer_names(&layers),
             vec![vec!["a"], vec!["b", "c"], vec!["d"]]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_running_list_orders_tasks_linked_by_a_symlink() {
+        let dir = temp_dir("build_running_list_symlink");
+        let real = dir.join("real");
+        let link = dir.join("link");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let list = TasksList {
+            tasks: vec![
+                // List the dependent task first to prove that the layers are
+                // reordered.
+                task("consumer", &real, &dir.join("b")),
+                task("producer", &dir.join("a"), &link),
+            ],
+        };
+
+        let layers = list.build_running_list();
+
+        // The producer's destination and the consumer's source are the same
+        // directory once the symlink is resolved, so the consumer must wait.
+        assert_eq!(
+            layer_names(&layers),
+            vec![vec!["producer"], vec!["consumer"]]
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_running_list_orders_tasks_reading_a_subdirectory_of_a_destination() {
+        let dir = temp_dir("build_running_list_nested_destination");
+        let list = TasksList {
+            tasks: vec![
+                // List the dependent task first to prove that the layers are
+                // reordered.
+                task(
+                    "consumer",
+                    &dir.join("backup").join("photos"),
+                    &dir.join("archive"),
+                ),
+                task("producer", &dir.join("src"), &dir.join("backup")),
+            ],
+        };
+
+        let layers = list.build_running_list();
+
+        // The consumer reads a subdirectory of the producer's destination.
+        assert_eq!(
+            layer_names(&layers),
+            vec![vec!["producer"], vec!["consumer"]]
+        );
+    }
+
+    #[test]
+    fn build_running_list_orders_tasks_reading_a_parent_of_a_destination() {
+        let dir = temp_dir("build_running_list_nested_source");
+        let list = TasksList {
+            tasks: vec![
+                // List the dependent task first to prove that the layers are
+                // reordered.
+                task("consumer", &dir.join("backup"), &dir.join("archive")),
+                task(
+                    "producer",
+                    &dir.join("src"),
+                    &dir.join("backup").join("photos"),
+                ),
+            ],
+        };
+
+        let layers = list.build_running_list();
+
+        // The consumer reads the parent of the producer's destination, so it
+        // must wait to see the producer's output.
+        assert_eq!(
+            layer_names(&layers),
+            vec![vec!["producer"], vec!["consumer"]]
         );
     }
 
