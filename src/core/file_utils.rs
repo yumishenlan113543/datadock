@@ -22,8 +22,12 @@ pub(super) type FailedFiles = Vec<(PathBuf, String)>;
 ///
 /// Unreadable entries are logged, passed to `report` so they can be shown to
 /// the user, and skipped. A missing `root` yields an empty set rather than an
-/// error.
-pub(super) fn collect_files(root: &Path, report: &mut dyn FnMut(String)) -> HashSet<PathBuf> {
+/// error. Collection stops early when `is_cancelled` returns `true`.
+pub(super) fn collect_files(
+    root: &Path,
+    report: &mut dyn FnMut(String),
+    is_cancelled: &dyn Fn() -> bool,
+) -> HashSet<PathBuf> {
     let mut files = HashSet::new();
 
     debug!("Collecting files under \"{}\"", root.display());
@@ -38,6 +42,16 @@ pub(super) fn collect_files(root: &Path, report: &mut dyn FnMut(String)) -> Hash
     }
 
     for entry in Walk::new(root) {
+        // Check between entries so a cancellation does not wait for the whole
+        // tree to be scanned.
+        if is_cancelled() {
+            debug!(
+                "Stopping file collection under \"{}\" because a cancellation was requested",
+                root.display()
+            );
+            return files;
+        }
+
         match entry {
             // Insert the path of every regular file into the set. The entry's
             // own file type is used (rather than `Path::is_file`, which follows
@@ -270,7 +284,7 @@ mod tests {
         let dir = temp_dir("collect_empty");
         fs::create_dir_all(&dir).unwrap();
 
-        let files = collect_files(&dir, &mut |_| {});
+        let files = collect_files(&dir, &mut |_| {}, &|| false);
         assert!(files.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
@@ -283,7 +297,9 @@ mod tests {
         write_file(&dir.join("sub").join("b.txt"), b"b");
         write_file(&dir.join("sub").join("deep").join("c.txt"), b"c");
 
-        let mut files: Vec<PathBuf> = collect_files(&dir, &mut |_| {}).into_iter().collect();
+        let mut files: Vec<PathBuf> = collect_files(&dir, &mut |_| {}, &|| false)
+            .into_iter()
+            .collect();
         files.sort();
 
         assert_eq!(
@@ -301,7 +317,29 @@ mod tests {
     #[test]
     fn collect_files_returns_empty_for_missing_root() {
         let dir = temp_dir("collect_missing");
-        assert!(collect_files(&dir, &mut |_| {}).is_empty());
+        assert!(collect_files(&dir, &mut |_| {}, &|| false).is_empty());
+    }
+
+    #[test]
+    fn collect_files_stops_when_cancelled() {
+        let dir = temp_dir("collect_cancelled");
+        write_file(&dir.join("a.txt"), b"a");
+        write_file(&dir.join("b.txt"), b"b");
+
+        // The first check happens before the first entry is processed; request
+        // cancellation on the next check to prove that the walk stops early.
+        let checks = std::cell::Cell::new(0);
+        let is_cancelled = || {
+            let check = checks.get();
+            checks.set(check + 1);
+            check > 0
+        };
+
+        let files = collect_files(&dir, &mut |_| {}, &is_cancelled);
+
+        assert!(files.is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -311,7 +349,7 @@ mod tests {
         write_file(&dir.join(".hidden.txt"), b"hidden");
         write_file(&dir.join(".hidden_dir").join("nested.txt"), b"nested");
 
-        let files = collect_files(&dir, &mut |_| {});
+        let files = collect_files(&dir, &mut |_| {}, &|| false);
         assert_eq!(files.len(), 1);
         assert!(files.contains(&dir.join("visible.txt")));
 
@@ -326,7 +364,7 @@ mod tests {
         write_file(&dir.join("ignored.txt"), b"ignored");
         write_file(&dir.join("ignored_dir").join("nested.txt"), b"nested");
 
-        let files = collect_files(&dir, &mut |_| {});
+        let files = collect_files(&dir, &mut |_| {}, &|| false);
         assert_eq!(files.len(), 1);
         assert!(files.contains(&dir.join("visible.txt")));
 
@@ -341,7 +379,7 @@ mod tests {
         write_file(&dir.join("visible.txt"), b"visible");
         write_file(&dir.join("ignored.txt"), b"ignored");
 
-        let files = collect_files(&dir, &mut |_| {});
+        let files = collect_files(&dir, &mut |_| {}, &|| false);
         assert_eq!(files.len(), 1);
         assert!(files.contains(&dir.join("visible.txt")));
 
@@ -358,7 +396,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("real_dir"), dir.join("link_dir")).unwrap();
         std::os::unix::fs::symlink(dir.join("missing.txt"), dir.join("broken_link.txt")).unwrap();
 
-        let files = collect_files(&dir, &mut |_| {});
+        let files = collect_files(&dir, &mut |_| {}, &|| false);
         assert_eq!(files.len(), 2);
         assert!(files.contains(&dir.join("real.txt")));
         assert!(files.contains(&dir.join("real_dir").join("nested.txt")));
@@ -380,7 +418,7 @@ mod tests {
         let root = dir.join("link");
         std::os::unix::fs::symlink(dir.join("real"), &root).unwrap();
 
-        let files = collect_files(&root, &mut |_| {});
+        let files = collect_files(&root, &mut |_| {}, &|| false);
         assert!(files.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
@@ -401,7 +439,7 @@ mod tests {
         let unreadable = fs::read_dir(&locked).is_err();
 
         let mut reported = Vec::new();
-        let files = collect_files(&dir, &mut |message| reported.push(message));
+        let files = collect_files(&dir, &mut |message| reported.push(message), &|| false);
 
         // Restore access so the test directory can be removed.
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();

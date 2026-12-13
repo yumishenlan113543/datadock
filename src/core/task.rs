@@ -333,18 +333,24 @@ impl Task {
     ///
     /// Files are discovered with [`collect_files`], so hidden and ignored files
     /// are not considered. Entries that cannot be read are passed to `report`.
-    /// A missing `src` or `dst` contributes an empty set rather than an error.
+    /// Scanning stops early when `is_cancelled` returns `true`. A missing `src`
+    /// or `dst` contributes an empty set rather than an error.
     fn compute_files_to_copy(
         &self,
         report: &mut dyn FnMut(String),
+        is_cancelled: &dyn Fn() -> bool,
     ) -> io::Result<Vec<(PathBuf, u64)>> {
         info!("Task `{}`: computing files to copy...", self.name);
 
-        let src_files = collect_files(&self.src, report);
-        let dst_files = collect_files(&self.dst, report);
+        let src_files = collect_files(&self.src, report, is_cancelled);
+        let dst_files = collect_files(&self.dst, report, is_cancelled);
 
         let mut to_copy = Vec::new();
         for src_path in src_files {
+            // Stop building the copy list once a cancellation was requested.
+            if is_cancelled() {
+                break;
+            }
             // Every collected path is under `src`, so this cannot fail.
             let rel = src_path
                 .strip_prefix(&self.src)
@@ -397,9 +403,9 @@ impl Task {
     /// cannot be created). When `verify` is enabled, a file that cannot be
     /// compared after copying is reported as a failed file.
     ///
-    /// Copying stops when `cancel` becomes `true`: the file currently being
-    /// copied is finished, verification is skipped, and the outcome reports
-    /// `cancelled`.
+    /// Scanning and copying stop when `cancel` becomes `true`: scanning stops
+    /// at the next entry, a file currently being copied is finished,
+    /// verification is skipped, and the outcome reports `cancelled`.
     fn run(&self, bar: ProgressBar, cancel: Arc<AtomicBool>) -> io::Result<TaskOutcome> {
         // Style the bar and show what the task is doing while its file list is
         // computed. The caller registered `bar`, so abandon it on failure
@@ -415,15 +421,34 @@ impl Task {
 
         // Determine which files to copy, reporting any unreadable entries above
         // the progress bar.
-        let files_to_copy = match self.compute_files_to_copy(&mut |message| {
-            bar.println(message);
-        }) {
+        let is_cancelled = || cancel.load(Ordering::Relaxed);
+        let files_to_copy = match self.compute_files_to_copy(
+            &mut |message| {
+                bar.println(message);
+            },
+            &is_cancelled,
+        ) {
             Ok(files) => files,
             Err(error) => {
                 bar.abandon();
                 return Err(error);
             }
         };
+
+        // A cancellation during scanning stops the task before any file is
+        // copied. Report it as cancelled rather than failed.
+        if is_cancelled() {
+            info!(
+                "Task `{}`: cancelled while scanning for files to copy",
+                self.name
+            );
+            bar.abandon();
+            return Ok(TaskOutcome {
+                failed_files: Vec::new(),
+                cancelled: true,
+            });
+        }
+
         if files_to_copy.is_empty() {
             info!(
                 "Task `{}`: nothing to copy from \"{}\" (destination is up to date)",
@@ -568,8 +593,9 @@ impl Task {
     ///
     /// Entries that cannot be read while scanning are passed to `report`.
     fn dry_run(&self, report: &mut dyn FnMut(String)) -> io::Result<Vec<PathBuf>> {
-        // Determine which files to copy.
-        let files_to_copy = self.compute_files_to_copy(report)?;
+        // Determine which files to copy. A dry run has no cancellation flag.
+        let is_cancelled = || false;
+        let files_to_copy = self.compute_files_to_copy(report, &is_cancelled)?;
         let paths: Vec<PathBuf> = files_to_copy
             .into_iter()
             .map(|(path, _size)| self.src.join(path))
@@ -1226,7 +1252,7 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
 
         let to_copy = task("t", &src, &dst)
-            .compute_files_to_copy(&mut |_| {})
+            .compute_files_to_copy(&mut |_| {}, &|| false)
             .unwrap();
 
         assert_eq!(to_copy, vec![(PathBuf::from("a.txt"), 1)]);
@@ -1245,7 +1271,7 @@ mod tests {
         write_file(&dst.join("same.txt"), b"identical");
 
         let to_copy = task("t", &src, &dst)
-            .compute_files_to_copy(&mut |_| {})
+            .compute_files_to_copy(&mut |_| {}, &|| false)
             .unwrap();
 
         assert_eq!(to_copy, vec![(PathBuf::from("changed.txt"), 11)]);
@@ -1265,7 +1291,7 @@ mod tests {
         write_file(&dst.join("same.txt"), b"identical");
 
         let to_copy = task_with_scan_contents("t", &src, &dst, false)
-            .compute_files_to_copy(&mut |_| {})
+            .compute_files_to_copy(&mut |_| {}, &|| false)
             .unwrap();
 
         // With content scanning disabled, only the missing file is copied; the
@@ -1285,7 +1311,7 @@ mod tests {
         write_file(&dst.join("extra.txt"), b"extra");
 
         let to_copy = task("t", &src, &dst)
-            .compute_files_to_copy(&mut |_| {})
+            .compute_files_to_copy(&mut |_| {}, &|| false)
             .unwrap();
 
         assert!(to_copy.is_empty());
@@ -1300,7 +1326,7 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
 
         let to_copy = task("t", &dir.join("src"), &dst)
-            .compute_files_to_copy(&mut |_| {})
+            .compute_files_to_copy(&mut |_| {}, &|| false)
             .unwrap();
         assert!(to_copy.is_empty());
 
@@ -1317,9 +1343,37 @@ mod tests {
         // treated as missing (tasks are not run at all unless both directories
         // exist; see `directories_exist`).
         let to_copy = task("t", &src, &dir.join("dst"))
-            .compute_files_to_copy(&mut |_| {})
+            .compute_files_to_copy(&mut |_| {}, &|| false)
             .unwrap();
         assert_eq!(to_copy, vec![(PathBuf::from("a.txt"), 1)]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compute_files_to_copy_stops_when_cancelled() {
+        let dir = temp_dir("compute_cancelled");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        write_file(&src.join("a.txt"), b"a");
+        fs::create_dir_all(&dst).unwrap();
+
+        // The first check happens before the first entry is processed; request
+        // cancellation on the next check, while the source is being scanned.
+        let checks = std::cell::Cell::new(0);
+        let is_cancelled = || {
+            let check = checks.get();
+            checks.set(check + 1);
+            check > 0
+        };
+
+        let to_copy = task("t", &src, &dst)
+            .compute_files_to_copy(&mut |_| {}, &is_cancelled)
+            .unwrap();
+
+        // The missing destination file would normally be copied, but the
+        // cancelled scan stops before the copy list is completed.
+        assert!(to_copy.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1336,7 +1390,7 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
 
         let to_copy = task("t", &src, &dst)
-            .compute_files_to_copy(&mut |_| {})
+            .compute_files_to_copy(&mut |_| {}, &|| false)
             .unwrap();
 
         assert_eq!(to_copy, vec![(PathBuf::from("visible.txt"), 7)]);

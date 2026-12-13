@@ -126,7 +126,7 @@ Run finished: 2 task(s) succeeded, 0 task(s) failed, 0 file(s) failed.
 - A task fails when planning its file list fails, when copying returns an error, or when its thread panics. A task still counts as succeeded if individual files fail to copy or verify; those are counted separately.
 - Tasks skipped because `src` or `dst` is missing are not counted at all.
 
-Press Ctrl-C to cancel. Each running task finishes the file it is currently copying, then stops before starting the next one; tasks that have not started are skipped, and verification is skipped. Files already copied remain in place. Additional Ctrl-C presses are ignored while the running tasks finish. The run reports how many tasks were stopped or skipped (they are not counted as failures) and exits with code `130`.
+Press Ctrl-C to cancel. Each running task stops scanning as soon as possible; if it is already copying a file, that file finishes, then the task stops before starting the next one. Tasks that have not started are skipped, and verification is skipped. Files already copied remain in place. Additional Ctrl-C presses are ignored while the running tasks finish. The run reports how many tasks were stopped or skipped (they are not counted as failures) and exits with code `130`.
 
 Run `datadock --help` for all options or `datadock --version` for the version.
 
@@ -223,7 +223,7 @@ Each file is streamed in fixed-size chunks to a temporary file in the same direc
 
 ### Concurrency
 
-Tasks are grouped into dependency-ordered layers: a task whose `src` is another task's `dst`, is nested inside it, or contains it runs only after that earlier task finishes, while tasks within a layer run in parallel on their own background threads. Each thread scans its source and destination, computes its copy list, and copies its files; progress bars for all running tasks are rendered together. A failure in one task does not prevent the others from running. Cancellation is cooperative: Ctrl-C sets a shared flag that every task checks before starting each file (see [Running tasks](#running-tasks)).
+Tasks are grouped into dependency-ordered layers: a task whose `src` is another task's `dst`, is nested inside it, or contains it runs only after that earlier task finishes, while tasks within a layer run in parallel on their own background threads. Each thread scans its source and destination, computes its copy list, and copies its files; progress bars for all running tasks are rendered together. A failure in one task does not prevent the others from running. Cancellation is cooperative: Ctrl-C sets a shared flag that every task checks while scanning and before starting each file (see [Running tasks](#running-tasks)).
 
 ---
 
