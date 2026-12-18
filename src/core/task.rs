@@ -683,17 +683,16 @@ impl TasksList {
 
         None
     }
-    /// Validate the task list, returning an error when any task or list-level
+    /// Validate the task list, returning an error when any list-level
     /// constraint is invalid.
     ///
-    /// Each task is validated first, then the list checks that names are unique
-    /// and that the paths do not form a cycle.
+    /// Individual tasks are validated when they are constructed, so this checks
+    /// only that names are unique and that the paths do not form a cycle.
     fn validate(&self) -> io::Result<()> {
-        // Validate each task individually, then reject duplicate names, which
-        // would make progress and result output ambiguous.
+        // Reject duplicate names, which would make progress and result output
+        // ambiguous.
         let mut names = HashSet::new();
         for task in &self.tasks {
-            task.validate()?;
             if !names.insert(task.name()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -934,28 +933,30 @@ mod tests {
         task_with_scan_contents(name, src, dst, true)
     }
 
-    /// Build a [`Task`] pointing at the given source and destination paths,
-    /// with content scanning set explicitly.
+    /// Build a validated [`Task`] pointing at the given source and destination
+    /// paths, with content scanning set explicitly.
     fn task_with_scan_contents(name: &str, src: &Path, dst: &Path, scan_contents: bool) -> Task {
-        Task {
-            name: name.to_string(),
-            src: src.to_path_buf(),
-            dst: dst.to_path_buf(),
+        Task::new(
+            name.to_string(),
+            src.to_path_buf(),
+            dst.to_path_buf(),
             scan_contents,
-            verify: false,
-        }
+            false,
+        )
+        .expect("test task should be valid")
     }
 
-    /// Build a [`Task`] with both content scanning and post-copy verification
-    /// enabled.
+    /// Build a validated [`Task`] with both content scanning and post-copy
+    /// verification enabled.
     fn verified_task(name: &str, src: &Path, dst: &Path) -> Task {
-        Task {
-            name: name.to_string(),
-            src: src.to_path_buf(),
-            dst: dst.to_path_buf(),
-            scan_contents: true,
-            verify: true,
-        }
+        Task::new(
+            name.to_string(),
+            src.to_path_buf(),
+            dst.to_path_buf(),
+            true,
+            true,
+        )
+        .expect("test task should be valid")
     }
 
     /// Run `task` on a hidden progress bar.
@@ -1409,6 +1410,11 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
         let src_file = dir.join("src_file");
         let dst_file = dir.join("dst_file");
+        // Build tasks before creating the files, since a task cannot be
+        // constructed pointing at an existing non-directory path.
+        let src_file_task = task("t", &src_file, &dst);
+        let dst_file_task = task("t", &src, &dst_file);
+        let both_file_task = task("t", &src_file, &dst_file);
         write_file(&src_file, b"x");
         write_file(&dst_file, b"x");
 
@@ -1421,9 +1427,9 @@ mod tests {
         // Both exist.
         assert!(task("t", &src, &dst).directories_exist());
         // Existing paths that are files are not directories.
-        assert!(!task("t", &src_file, &dst).directories_exist());
-        assert!(!task("t", &src, &dst_file).directories_exist());
-        assert!(!task("t", &src_file, &dst_file).directories_exist());
+        assert!(!src_file_task.directories_exist());
+        assert!(!dst_file_task.directories_exist());
+        assert!(!both_file_task.directories_exist());
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1452,45 +1458,6 @@ mod tests {
     }
 
     // --- TasksList mutation -------------------------------------------------
-
-    #[test]
-    fn add_task_revalidates_task_built_inside_the_module() {
-        let dir = temp_dir("add_task_revalidates");
-        let invalid = Task {
-            name: "relative".to_string(),
-            src: PathBuf::from("relative/photos"),
-            dst: dir.join("backup"),
-            scan_contents: true,
-            verify: false,
-        };
-
-        let mut list = TasksList::default();
-        let result = list.add_task(invalid);
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        // A rejected task must not be kept.
-        assert!(list.tasks().is_empty());
-    }
-
-    #[test]
-    fn set_tasks_revalidates_task_built_inside_the_module() {
-        let dir = temp_dir("set_tasks_revalidates");
-        let invalid = Task {
-            name: "relative".to_string(),
-            src: PathBuf::from("relative/photos"),
-            dst: dir.join("backup"),
-            scan_contents: true,
-            verify: false,
-        };
-
-        let mut list = TasksList::default();
-        let result = list.set_tasks(vec![invalid]);
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert!(list.tasks().is_empty());
-    }
 
     #[test]
     fn set_tasks_rejects_invalid_list_and_keeps_previous_contents() {
