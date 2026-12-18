@@ -273,11 +273,11 @@ fn copy_file_stream(src: &Path, dst: &Path, bar: &ProgressBar) -> io::Result<()>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_utils::{hidden_bar, temp_dir, write_file};
+mod collect_files_tests {
+    //! [collect_files] tests.
 
-    // --- collect_files ------------------------------------------------------
+    use super::*;
+    use crate::test_utils::{temp_dir, write_file};
 
     #[test]
     fn collect_files_returns_empty_for_empty_dir() {
@@ -450,179 +450,14 @@ mod tests {
             assert!(reported.iter().any(|message| message.contains("locked")));
         }
     }
+}
 
-    // --- files_differ -------------------------------------------------------
+#[cfg(test)]
+mod copy_file_list_tests {
+    //! [copy_file_list] tests.
 
-    #[test]
-    fn files_differ_identical_contents_is_false() {
-        let dir = temp_dir("differ_same");
-        let a = dir.join("a");
-        let b = dir.join("b");
-        write_file(&a, b"same content");
-        write_file(&b, b"same content");
-
-        assert!(!files_differ(&a, &b).unwrap());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn files_differ_empty_files_are_identical() {
-        let dir = temp_dir("differ_empty");
-        let a = dir.join("a");
-        let b = dir.join("b");
-        write_file(&a, b"");
-        write_file(&b, b"");
-
-        assert!(!files_differ(&a, &b).unwrap());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn files_differ_different_size_is_true() {
-        let dir = temp_dir("differ_size");
-        let a = dir.join("a");
-        let b = dir.join("b");
-        write_file(&a, b"short");
-        write_file(&b, b"a much longer content");
-
-        assert!(files_differ(&a, &b).unwrap());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn files_differ_different_content_same_size_is_true() {
-        let dir = temp_dir("differ_content");
-        let a = dir.join("a");
-        let b = dir.join("b");
-        write_file(&a, b"aaaa");
-        write_file(&b, b"bbbb");
-
-        assert!(files_differ(&a, &b).unwrap());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn files_differ_large_files_differing_at_the_end() {
-        let dir = temp_dir("differ_large");
-        let a = dir.join("a");
-        let b = dir.join("b");
-
-        // Larger than the BufReader's default buffer, so the comparison loops
-        // over multiple chunks; the files differ only in the last byte.
-        let mut content_a = vec![b'x'; 64 * 1024];
-        let mut content_b = content_a.clone();
-        *content_a.last_mut().unwrap() = b'a';
-        *content_b.last_mut().unwrap() = b'b';
-        write_file(&a, &content_a);
-        write_file(&b, &content_b);
-
-        assert!(files_differ(&a, &b).unwrap());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn files_differ_errors_on_missing_file() {
-        let dir = temp_dir("differ_missing");
-        let a = dir.join("a");
-        write_file(&a, b"x");
-
-        assert!(files_differ(&a, &dir.join("nope")).is_err());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    // --- copy_file_stream ---------------------------------------------------
-
-    #[test]
-    fn copy_file_stream_copies_contents() {
-        let dir = temp_dir("copy_stream");
-        let src = dir.join("src.txt");
-        let dst = dir.join("dst.txt");
-        write_file(&src, b"hello world");
-
-        copy_file_stream(&src, &dst, &hidden_bar()).unwrap();
-
-        assert_eq!(fs::read(&dst).unwrap(), b"hello world");
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn copy_file_stream_copies_large_files() {
-        let dir = temp_dir("copy_stream_large");
-        let src = dir.join("src.bin");
-        let dst = dir.join("dst.bin");
-
-        // Larger than the 64 KiB copy buffer, forcing several read/write loops.
-        let content = vec![0xABu8; 128 * 1024];
-        write_file(&src, &content);
-
-        copy_file_stream(&src, &dst, &hidden_bar()).unwrap();
-
-        assert_eq!(fs::read(&dst).unwrap(), content);
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn copy_file_stream_errors_on_missing_source() {
-        let dir = temp_dir("copy_stream_missing");
-        fs::create_dir_all(&dir).unwrap();
-
-        assert!(copy_file_stream(&dir.join("nope"), &dir.join("dst"), &hidden_bar()).is_err());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn copy_file_stream_preserves_existing_destination_on_failure() {
-        let dir = temp_dir("copy_stream_preserve");
-        let src = dir.join("src");
-        let dst = dir.join("dst");
-        // A directory passed as a "file" opens successfully on Unix but fails
-        // on read (EISDIR), after the temporary file has been created.
-        fs::create_dir_all(src.join("dir_a")).unwrap();
-        // A pre-existing destination that must survive the failed copy intact.
-        write_file(&dst, b"original");
-
-        let bar = hidden_bar();
-        let result = copy_file_stream(&src.join("dir_a"), &dst, &bar);
-
-        assert!(result.is_err());
-        assert_eq!(fs::read(&dst).unwrap(), b"original");
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn copy_file_stream_does_not_write_through_destination_symlink() {
-        let dir = temp_dir("copy_stream_dst_symlink");
-        let src = dir.join("src.txt");
-        let target = dir.join("target.txt");
-        let dst = dir.join("dst.txt");
-        write_file(&src, b"new");
-        write_file(&target, b"original");
-        std::os::unix::fs::symlink(&target, &dst).unwrap();
-
-        copy_file_stream(&src, &dst, &hidden_bar()).unwrap();
-
-        // The symlink itself is replaced by the copied file; its target is
-        // left untouched instead of being written through.
-        assert_eq!(fs::read(&dst).unwrap(), b"new");
-        assert!(!fs::symlink_metadata(&dst).unwrap().file_type().is_symlink());
-        assert_eq!(fs::read(&target).unwrap(), b"original");
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    // --- copy_file_list -----------------------------------------------------
+    use super::*;
+    use crate::test_utils::{hidden_bar, temp_dir, write_file};
 
     #[test]
     fn copy_file_list_preserves_relative_structure() {
@@ -783,6 +618,189 @@ mod tests {
         assert_eq!(failed_path, &src.join("dir_a"));
         assert!(!error_message.is_empty());
         assert_eq!(fs::read(dst.join("dir_a")).unwrap(), b"original");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod copy_file_stream_tests {
+    //! [copy_file_stream] tests.
+
+    use super::*;
+    use crate::test_utils::{hidden_bar, temp_dir, write_file};
+
+    #[test]
+    fn copy_file_stream_copies_contents() {
+        let dir = temp_dir("copy_stream");
+        let src = dir.join("src.txt");
+        let dst = dir.join("dst.txt");
+        write_file(&src, b"hello world");
+
+        copy_file_stream(&src, &dst, &hidden_bar()).unwrap();
+
+        assert_eq!(fs::read(&dst).unwrap(), b"hello world");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copy_file_stream_copies_large_files() {
+        let dir = temp_dir("copy_stream_large");
+        let src = dir.join("src.bin");
+        let dst = dir.join("dst.bin");
+
+        // Larger than the 64 KiB copy buffer, forcing several read/write loops.
+        let content = vec![0xABu8; 128 * 1024];
+        write_file(&src, &content);
+
+        copy_file_stream(&src, &dst, &hidden_bar()).unwrap();
+
+        assert_eq!(fs::read(&dst).unwrap(), content);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copy_file_stream_errors_on_missing_source() {
+        let dir = temp_dir("copy_stream_missing");
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(copy_file_stream(&dir.join("nope"), &dir.join("dst"), &hidden_bar()).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_file_stream_preserves_existing_destination_on_failure() {
+        let dir = temp_dir("copy_stream_preserve");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        // A directory passed as a "file" opens successfully on Unix but fails
+        // on read (EISDIR), after the temporary file has been created.
+        fs::create_dir_all(src.join("dir_a")).unwrap();
+        // A pre-existing destination that must survive the failed copy intact.
+        write_file(&dst, b"original");
+
+        let bar = hidden_bar();
+        let result = copy_file_stream(&src.join("dir_a"), &dst, &bar);
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"original");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_file_stream_does_not_write_through_destination_symlink() {
+        let dir = temp_dir("copy_stream_dst_symlink");
+        let src = dir.join("src.txt");
+        let target = dir.join("target.txt");
+        let dst = dir.join("dst.txt");
+        write_file(&src, b"new");
+        write_file(&target, b"original");
+        std::os::unix::fs::symlink(&target, &dst).unwrap();
+
+        copy_file_stream(&src, &dst, &hidden_bar()).unwrap();
+
+        // The symlink itself is replaced by the copied file; its target is
+        // left untouched instead of being written through.
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+        assert!(!fs::symlink_metadata(&dst).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod files_differ_tests {
+    //! [files_differ] tests.
+
+    use super::*;
+    use crate::test_utils::{temp_dir, write_file};
+
+    #[test]
+    fn files_differ_identical_contents_is_false() {
+        let dir = temp_dir("differ_same");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        write_file(&a, b"same content");
+        write_file(&b, b"same content");
+
+        assert!(!files_differ(&a, &b).unwrap());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_differ_empty_files_are_identical() {
+        let dir = temp_dir("differ_empty");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        write_file(&a, b"");
+        write_file(&b, b"");
+
+        assert!(!files_differ(&a, &b).unwrap());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_differ_different_size_is_true() {
+        let dir = temp_dir("differ_size");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        write_file(&a, b"short");
+        write_file(&b, b"a much longer content");
+
+        assert!(files_differ(&a, &b).unwrap());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_differ_different_content_same_size_is_true() {
+        let dir = temp_dir("differ_content");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        write_file(&a, b"aaaa");
+        write_file(&b, b"bbbb");
+
+        assert!(files_differ(&a, &b).unwrap());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_differ_large_files_differing_at_the_end() {
+        let dir = temp_dir("differ_large");
+        let a = dir.join("a");
+        let b = dir.join("b");
+
+        // Larger than the BufReader's default buffer, so the comparison loops
+        // over multiple chunks; the files differ only in the last byte.
+        let mut content_a = vec![b'x'; 64 * 1024];
+        let mut content_b = content_a.clone();
+        *content_a.last_mut().unwrap() = b'a';
+        *content_b.last_mut().unwrap() = b'b';
+        write_file(&a, &content_a);
+        write_file(&b, &content_b);
+
+        assert!(files_differ(&a, &b).unwrap());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_differ_errors_on_missing_file() {
+        let dir = temp_dir("differ_missing");
+        let a = dir.join("a");
+        write_file(&a, b"x");
+
+        assert!(files_differ(&a, &dir.join("nope")).is_err());
 
         fs::remove_dir_all(&dir).unwrap();
     }

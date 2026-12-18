@@ -174,11 +174,166 @@ impl TasksList {
 }
 
 #[cfg(test)]
-mod tests {
+mod cycles_tests {
+    //! Cycles tests.
+
     use super::*;
     use crate::test_utils::{temp_dir, toml_path};
 
-    // --- Deserialization ----------------------------------------------------
+    #[test]
+    fn load_from_rejects_cycles() {
+        let dir = temp_dir("rejects_cycles");
+        let config_path = dir.join("tasks.toml");
+        let a = toml_path(&dir.join("a"));
+        let b = toml_path(&dir.join("b"));
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+                [[tasks]]
+                name = "a-to-b"
+                src = "{a}"
+                dst = "{b}"
+
+                [[tasks]]
+                name = "b-to-a"
+                src = "{b}"
+                dst = "{a}"
+            "#
+            ),
+        )
+        .unwrap();
+
+        let mut list = TasksList::default();
+        let result = list.load_from(&config_path);
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // A rejected config must not replace the previous contents.
+        assert!(list.tasks().is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_from_accepts_task_chain() {
+        let dir = temp_dir("accepts_task_chain");
+        let config_path = dir.join("tasks.toml");
+        let a = toml_path(&dir.join("a"));
+        let b = toml_path(&dir.join("b"));
+        let c = toml_path(&dir.join("c"));
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+                [[tasks]]
+                name = "a-to-b"
+                src = "{a}"
+                dst = "{b}"
+
+                [[tasks]]
+                name = "b-to-c"
+                src = "{b}"
+                dst = "{c}"
+            "#
+            ),
+        )
+        .unwrap();
+
+        let mut list = TasksList::default();
+        list.load_from(&config_path).unwrap();
+
+        // A chain is not a cycle, so it must load successfully.
+        assert_eq!(list.tasks().len(), 2);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_rejects_cycle_through_symlink() {
+        let dir = temp_dir("rejects_symlink_cycle");
+        let config_path = dir.join("tasks.toml");
+        let real_a = dir.join("real_a");
+        let real_b = dir.join("real_b");
+        let link_b = dir.join("link_b");
+
+        fs::create_dir_all(&real_a).unwrap();
+        fs::create_dir_all(&real_b).unwrap();
+        std::os::unix::fs::symlink(&real_b, &link_b).unwrap();
+
+        // `link_b` resolves to `real_b`, so these two tasks form a cycle only
+        // after canonicalization.
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+                [[tasks]]
+                name = "a-to-b"
+                src = "{}"
+                dst = "{}"
+
+                [[tasks]]
+                name = "b-to-a"
+                src = "{}"
+                dst = "{}"
+            "#,
+                toml_path(&real_a),
+                toml_path(&link_b),
+                toml_path(&real_b),
+                toml_path(&real_a),
+            ),
+        )
+        .unwrap();
+
+        let mut list = TasksList::default();
+        let result = list.load_from(&config_path);
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn add_task_rejects_cycle_without_writing() {
+        let dir = temp_dir("add_rejects_cycle");
+        let config_path = dir.join("tasks.toml");
+        let a = dir.join("a");
+        let b = dir.join("b");
+
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut list = TasksList::default();
+        list.add_task(Task::new("a-to-b".into(), a.clone(), b.clone(), true, false).unwrap())
+            .unwrap();
+        list.save_to(&config_path).unwrap();
+        let saved = fs::read_to_string(&config_path).unwrap();
+
+        let result = list.add_task(Task::new("b-to-a".into(), b, a, true, false).unwrap());
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // The rejected task must not be kept, so saving again is a no-op.
+        assert_eq!(list.tasks().len(), 1);
+        list.save_to(&config_path).unwrap();
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), saved);
+        assert!(!saved.contains("b-to-a"));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod deserialization_tests {
+    //! Deserialization tests.
+
+    use super::*;
+    use crate::test_utils::{temp_dir, toml_path};
 
     #[test]
     fn deserializes_empty_toml() {
@@ -249,8 +404,189 @@ mod tests {
         assert!(serialized.contains("verify = true"));
         assert!(serialized.contains("verify = false"));
     }
+}
 
-    // --- Loading ------------------------------------------------------------
+#[cfg(test)]
+mod load_validation_tests {
+    //! Load validation tests.
+
+    use super::*;
+    use crate::test_utils::{temp_dir, toml_path};
+
+    #[test]
+    fn load_from_errors_on_invalid_toml() {
+        let dir = temp_dir("errors_on_invalid_toml");
+        let config_path = dir.join("tasks.toml");
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&config_path, "not [ valid toml").unwrap();
+
+        let mut list = TasksList::default();
+        let result = list.load_from(&config_path);
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_from_rejects_missing_required_fields() {
+        let dir = temp_dir("rejects_missing_required_fields");
+        fs::create_dir_all(&dir).unwrap();
+        let src = toml_path(&dir.join("photos"));
+        let dst = toml_path(&dir.join("backup").join("photos"));
+
+        let cases = [
+            (
+                "name",
+                format!(
+                    r#"
+                    [[tasks]]
+                    src = "{src}"
+                    dst = "{dst}"
+                "#
+                ),
+            ),
+            (
+                "src",
+                format!(
+                    r#"
+                    [[tasks]]
+                    name = "photos"
+                    dst = "{dst}"
+                "#
+                ),
+            ),
+            (
+                "dst",
+                format!(
+                    r#"
+                    [[tasks]]
+                    name = "photos"
+                    src = "{src}"
+                "#
+                ),
+            ),
+        ];
+
+        for (field, toml) in cases {
+            let config_path = dir.join(format!("missing_{field}.toml"));
+            fs::write(&config_path, toml).unwrap();
+
+            let mut list = TasksList::default();
+            let result = list.load_from(&config_path);
+
+            assert!(result.is_err(), "missing `{field}` should be rejected");
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_from_defaults_missing_optional_fields() {
+        let dir = temp_dir("defaults_missing_optional_fields");
+        let config_path = dir.join("tasks.toml");
+        let src = toml_path(&dir.join("photos"));
+        let dst = toml_path(&dir.join("backup").join("photos"));
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+                [[tasks]]
+                name = "photos"
+                src = "{src}"
+                dst = "{dst}"
+            "#
+            ),
+        )
+        .unwrap();
+
+        let mut list = TasksList::default();
+        list.load_from(&config_path).unwrap();
+
+        assert_eq!(list.tasks().len(), 1);
+        assert!(!list.tasks()[0].scan_contents());
+        assert!(!list.tasks()[0].verify());
+
+        let raw = list.to_raw();
+        let serialized = toml::to_string(&raw.tasks[0]).unwrap();
+        assert!(serialized.contains("scan_contents = false"));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_from_rejects_relative_path() {
+        let dir = temp_dir("rejects_relative_path");
+        let config_path = dir.join("tasks.toml");
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+                [[tasks]]
+                name = "photos"
+                src = "photos"
+                dst = "{}"
+                scan_contents = true
+            "#,
+                toml_path(&dir.join("backup").join("photos")),
+            ),
+        )
+        .unwrap();
+
+        let mut list = TasksList::default();
+        let result = list.load_from(&config_path);
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_from_rejects_nested_paths() {
+        let dir = temp_dir("rejects_nested_paths");
+        let config_path = dir.join("tasks.toml");
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+                [[tasks]]
+                name = "photos"
+                src = "{}"
+                dst = "{}"
+                scan_contents = true
+            "#,
+                toml_path(&dir.join("photos")),
+                toml_path(&dir.join("photos").join("backup")),
+            ),
+        )
+        .unwrap();
+
+        let mut list = TasksList::default();
+        let result = list.load_from(&config_path);
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod loading_tests {
+    //! Loading tests.
+
+    use super::*;
+    use crate::test_utils::{temp_dir, toml_path};
 
     #[test]
     fn load_from_creates_missing_file() {
@@ -301,8 +637,40 @@ mod tests {
 
         fs::remove_dir_all(&dir).unwrap();
     }
+}
 
-    // --- Saving -------------------------------------------------------------
+#[cfg(test)]
+mod save_errors_tests {
+    //! Save errors tests.
+
+    use super::*;
+    use crate::test_utils::temp_dir;
+
+    #[test]
+    fn save_persist_failure_leaves_destination_unchanged() {
+        let dir = temp_dir("save_persist_failure");
+        let config_path = dir.join("tasks.toml");
+
+        // Make the destination a directory so the atomic replace cannot
+        // overwrite it with the config file.
+        fs::create_dir_all(&config_path).unwrap();
+
+        let list = TasksList::default();
+        let result = list.save_to(&config_path);
+
+        assert!(result.is_err());
+        assert!(config_path.is_dir());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod saving_tests {
+    //! Saving tests.
+
+    use super::*;
+    use crate::test_utils::{temp_dir, toml_path};
 
     #[test]
     fn save_creates_parent_directories_and_round_trips() {
@@ -477,344 +845,6 @@ mod tests {
         let mut reloaded = TasksList::default();
         reloaded.load_from(&config_path).unwrap();
         assert!(reloaded.tasks().is_empty());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    // --- Load validation ----------------------------------------------------
-
-    #[test]
-    fn load_from_errors_on_invalid_toml() {
-        let dir = temp_dir("errors_on_invalid_toml");
-        let config_path = dir.join("tasks.toml");
-
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(&config_path, "not [ valid toml").unwrap();
-
-        let mut list = TasksList::default();
-        let result = list.load_from(&config_path);
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn load_from_rejects_missing_required_fields() {
-        let dir = temp_dir("rejects_missing_required_fields");
-        fs::create_dir_all(&dir).unwrap();
-        let src = toml_path(&dir.join("photos"));
-        let dst = toml_path(&dir.join("backup").join("photos"));
-
-        let cases = [
-            (
-                "name",
-                format!(
-                    r#"
-                    [[tasks]]
-                    src = "{src}"
-                    dst = "{dst}"
-                "#
-                ),
-            ),
-            (
-                "src",
-                format!(
-                    r#"
-                    [[tasks]]
-                    name = "photos"
-                    dst = "{dst}"
-                "#
-                ),
-            ),
-            (
-                "dst",
-                format!(
-                    r#"
-                    [[tasks]]
-                    name = "photos"
-                    src = "{src}"
-                "#
-                ),
-            ),
-        ];
-
-        for (field, toml) in cases {
-            let config_path = dir.join(format!("missing_{field}.toml"));
-            fs::write(&config_path, toml).unwrap();
-
-            let mut list = TasksList::default();
-            let result = list.load_from(&config_path);
-
-            assert!(result.is_err(), "missing `{field}` should be rejected");
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
-        }
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn load_from_defaults_missing_optional_fields() {
-        let dir = temp_dir("defaults_missing_optional_fields");
-        let config_path = dir.join("tasks.toml");
-        let src = toml_path(&dir.join("photos"));
-        let dst = toml_path(&dir.join("backup").join("photos"));
-
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            &config_path,
-            format!(
-                r#"
-                [[tasks]]
-                name = "photos"
-                src = "{src}"
-                dst = "{dst}"
-            "#
-            ),
-        )
-        .unwrap();
-
-        let mut list = TasksList::default();
-        list.load_from(&config_path).unwrap();
-
-        assert_eq!(list.tasks().len(), 1);
-        assert!(!list.tasks()[0].scan_contents());
-        assert!(!list.tasks()[0].verify());
-
-        let raw = list.to_raw();
-        let serialized = toml::to_string(&raw.tasks[0]).unwrap();
-        assert!(serialized.contains("scan_contents = false"));
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn load_from_rejects_relative_path() {
-        let dir = temp_dir("rejects_relative_path");
-        let config_path = dir.join("tasks.toml");
-
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            &config_path,
-            format!(
-                r#"
-                [[tasks]]
-                name = "photos"
-                src = "photos"
-                dst = "{}"
-                scan_contents = true
-            "#,
-                toml_path(&dir.join("backup").join("photos")),
-            ),
-        )
-        .unwrap();
-
-        let mut list = TasksList::default();
-        let result = list.load_from(&config_path);
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn load_from_rejects_nested_paths() {
-        let dir = temp_dir("rejects_nested_paths");
-        let config_path = dir.join("tasks.toml");
-
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            &config_path,
-            format!(
-                r#"
-                [[tasks]]
-                name = "photos"
-                src = "{}"
-                dst = "{}"
-                scan_contents = true
-            "#,
-                toml_path(&dir.join("photos")),
-                toml_path(&dir.join("photos").join("backup")),
-            ),
-        )
-        .unwrap();
-
-        let mut list = TasksList::default();
-        let result = list.load_from(&config_path);
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    // --- Cycles -------------------------------------------------------------
-
-    #[test]
-    fn load_from_rejects_cycles() {
-        let dir = temp_dir("rejects_cycles");
-        let config_path = dir.join("tasks.toml");
-        let a = toml_path(&dir.join("a"));
-        let b = toml_path(&dir.join("b"));
-
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            &config_path,
-            format!(
-                r#"
-                [[tasks]]
-                name = "a-to-b"
-                src = "{a}"
-                dst = "{b}"
-
-                [[tasks]]
-                name = "b-to-a"
-                src = "{b}"
-                dst = "{a}"
-            "#
-            ),
-        )
-        .unwrap();
-
-        let mut list = TasksList::default();
-        let result = list.load_from(&config_path);
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        // A rejected config must not replace the previous contents.
-        assert!(list.tasks().is_empty());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn load_from_accepts_task_chain() {
-        let dir = temp_dir("accepts_task_chain");
-        let config_path = dir.join("tasks.toml");
-        let a = toml_path(&dir.join("a"));
-        let b = toml_path(&dir.join("b"));
-        let c = toml_path(&dir.join("c"));
-
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            &config_path,
-            format!(
-                r#"
-                [[tasks]]
-                name = "a-to-b"
-                src = "{a}"
-                dst = "{b}"
-
-                [[tasks]]
-                name = "b-to-c"
-                src = "{b}"
-                dst = "{c}"
-            "#
-            ),
-        )
-        .unwrap();
-
-        let mut list = TasksList::default();
-        list.load_from(&config_path).unwrap();
-
-        // A chain is not a cycle, so it must load successfully.
-        assert_eq!(list.tasks().len(), 2);
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn load_from_rejects_cycle_through_symlink() {
-        let dir = temp_dir("rejects_symlink_cycle");
-        let config_path = dir.join("tasks.toml");
-        let real_a = dir.join("real_a");
-        let real_b = dir.join("real_b");
-        let link_b = dir.join("link_b");
-
-        fs::create_dir_all(&real_a).unwrap();
-        fs::create_dir_all(&real_b).unwrap();
-        std::os::unix::fs::symlink(&real_b, &link_b).unwrap();
-
-        // `link_b` resolves to `real_b`, so these two tasks form a cycle only
-        // after canonicalization.
-        fs::write(
-            &config_path,
-            format!(
-                r#"
-                [[tasks]]
-                name = "a-to-b"
-                src = "{}"
-                dst = "{}"
-
-                [[tasks]]
-                name = "b-to-a"
-                src = "{}"
-                dst = "{}"
-            "#,
-                toml_path(&real_a),
-                toml_path(&link_b),
-                toml_path(&real_b),
-                toml_path(&real_a),
-            ),
-        )
-        .unwrap();
-
-        let mut list = TasksList::default();
-        let result = list.load_from(&config_path);
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn add_task_rejects_cycle_without_writing() {
-        let dir = temp_dir("add_rejects_cycle");
-        let config_path = dir.join("tasks.toml");
-        let a = dir.join("a");
-        let b = dir.join("b");
-
-        fs::create_dir_all(&dir).unwrap();
-
-        let mut list = TasksList::default();
-        list.add_task(Task::new("a-to-b".into(), a.clone(), b.clone(), true, false).unwrap())
-            .unwrap();
-        list.save_to(&config_path).unwrap();
-        let saved = fs::read_to_string(&config_path).unwrap();
-
-        let result = list.add_task(Task::new("b-to-a".into(), b, a, true, false).unwrap());
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        // The rejected task must not be kept, so saving again is a no-op.
-        assert_eq!(list.tasks().len(), 1);
-        list.save_to(&config_path).unwrap();
-        assert_eq!(fs::read_to_string(&config_path).unwrap(), saved);
-        assert!(!saved.contains("b-to-a"));
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    // --- Save errors --------------------------------------------------------
-
-    #[test]
-    fn save_persist_failure_leaves_destination_unchanged() {
-        let dir = temp_dir("save_persist_failure");
-        let config_path = dir.join("tasks.toml");
-
-        // Make the destination a directory so the atomic replace cannot
-        // overwrite it with the config file.
-        fs::create_dir_all(&config_path).unwrap();
-
-        let list = TasksList::default();
-        let result = list.save_to(&config_path);
-
-        assert!(result.is_err());
-        assert!(config_path.is_dir());
 
         fs::remove_dir_all(&dir).unwrap();
     }
