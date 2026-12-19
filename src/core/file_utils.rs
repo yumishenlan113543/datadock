@@ -8,6 +8,9 @@ use indicatif::ProgressBar;
 use log::{debug, info, warn};
 use tempfile::NamedTempFile;
 
+/// Size of the buffer used for content comparisons and file copies.
+const IO_BUFFER_SIZE: usize = 256 * 1024;
+
 /// The files that failed to copy or verify, each paired with its error message.
 pub(super) type FailedFiles = Vec<(PathBuf, String)>;
 
@@ -93,9 +96,10 @@ pub(super) fn files_differ(file_a: &Path, file_b: &Path) -> io::Result<bool> {
         return Ok(true);
     }
 
-    // Sizes are equal; compare the contents chunk by chunk.
-    let mut a = BufReader::new(fs::File::open(file_a)?);
-    let mut b = BufReader::new(fs::File::open(file_b)?);
+    // Sizes are equal; compare the contents chunk by chunk. A larger buffer
+    // than `BufReader`'s default reduces the number of read syscalls.
+    let mut a = BufReader::with_capacity(IO_BUFFER_SIZE, fs::File::open(file_a)?);
+    let mut b = BufReader::with_capacity(IO_BUFFER_SIZE, fs::File::open(file_b)?);
 
     loop {
         let buf_a = a.fill_buf()?;
@@ -114,31 +118,6 @@ pub(super) fn files_differ(file_a: &Path, file_b: &Path) -> io::Result<bool> {
         a.consume(n);
         b.consume(n);
     }
-}
-
-/// Return the first existing symlink among the directories leading to `rel`
-/// under `root`, if any.
-///
-/// Used to refuse copying through a symlinked destination directory: path
-/// resolution would otherwise follow the link and write outside `root`.
-fn first_symlink_in_parent(root: &Path, rel: &Path) -> io::Result<Option<PathBuf>> {
-    let Some(parent) = rel.parent() else {
-        return Ok(None);
-    };
-
-    let mut path = root.to_path_buf();
-    for component in parent.components() {
-        path.push(component);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(Some(path)),
-            Ok(_) => {}
-            // A missing component means the remaining ones cannot exist yet.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        }
-    }
-
-    Ok(None)
 }
 
 /// Copy every file in `files` from under `src` to the matching path under
@@ -170,6 +149,9 @@ pub(super) fn copy_file_list(
     );
     let mut failures = Vec::new();
     let mut cancelled = false;
+    // Destination directories already checked and known to exist, keyed by
+    // their full path, so repeated files do not repeat the same syscalls.
+    let mut verified_dirs = HashSet::new();
 
     for (rel, _size) in files {
         // Stop before starting another file once a cancellation was requested.
@@ -185,7 +167,7 @@ pub(super) fn copy_file_list(
         // Refuse to copy through a symlinked destination directory: creating
         // the parent and renaming the file into place would follow the link and
         // write outside `dst`.
-        if let Some(link) = first_symlink_in_parent(dst, rel)? {
+        if let Some(link) = prepare_target_parent(dst, rel, target.parent(), &mut verified_dirs)? {
             let message = format!(
                 "destination path component \"{}\" is a symlink",
                 link.display()
@@ -196,11 +178,6 @@ pub(super) fn copy_file_list(
             );
             failures.push((src_path, message));
             continue;
-        }
-
-        // Create parent directory (keep directory structure)
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
         }
 
         // Copy file
@@ -245,13 +222,13 @@ pub(super) fn copy_file_list(
 /// The copy is written to a temporary file and atomically renamed into place on
 /// success, so a failed copy never truncates an existing destination.
 fn copy_file_stream(src: &Path, dst: &Path, bar: &ProgressBar) -> io::Result<()> {
-    let mut reader = BufReader::new(fs::File::open(src)?);
+    let mut reader = fs::File::open(src)?;
 
     // The temporary file lives next to `dst` (same directory) so the final
     // rename is atomic; it is removed automatically if anything goes wrong.
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; IO_BUFFER_SIZE];
 
     loop {
         let n = reader.read(&mut buf)?;
@@ -263,13 +240,101 @@ fn copy_file_stream(src: &Path, dst: &Path, bar: &ProgressBar) -> io::Result<()>
     }
 
     // `fs::copy` also copies the permission bits; mirror that here (on the
-    // temporary file, before it is moved into place).
-    fs::set_permissions(tmp.path(), fs::metadata(src)?.permissions())?;
+    // temporary file, before it is moved into place). Reuse the open source
+    // handle and the temporary file handle to avoid extra path lookups.
+    tmp.as_file()
+        .set_permissions(reader.metadata()?.permissions())?;
 
     // Atomically replace `dst` with the fully-written temporary file.
     tmp.persist(dst).map_err(|e| e.error)?;
 
     Ok(())
+}
+
+/// Yield each directory path between `root` and `rel`'s parent, excluding
+/// `root` itself.
+fn parent_dir_paths(root: &Path, rel: &Path) -> impl Iterator<Item = PathBuf> {
+    let mut path = root.to_path_buf();
+    rel.parent()
+        .into_iter()
+        .flat_map(|parent| parent.components())
+        .map(move |component| {
+            path.push(component);
+            path.clone()
+        })
+}
+
+/// Return the first existing symlink among the directories leading to `rel`
+/// under `root`, if any.
+///
+/// Used to refuse copying through a symlinked destination directory: path
+/// resolution would otherwise follow the link and write outside `root`.
+///
+/// Directories already checked are recorded in `verified_dirs` so later files
+/// do not repeat the same metadata syscalls.
+fn first_symlink_in_parent(
+    root: &Path,
+    rel: &Path,
+    verified_dirs: &mut HashSet<PathBuf>,
+) -> io::Result<Option<PathBuf>> {
+    for path in parent_dir_paths(root, rel) {
+        if verified_dirs.contains(&path) {
+            continue;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(Some(path)),
+            Ok(metadata) if metadata.is_dir() => {
+                verified_dirs.insert(path);
+            }
+            Ok(_) => {}
+            // A missing component means the remaining ones cannot exist yet.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+
+    Ok(None)
+}
+
+/// Record every directory on the way to `rel` as verified after the target
+/// parent has been created successfully.
+fn mark_parent_dirs_verified(root: &Path, rel: &Path, verified_dirs: &mut HashSet<PathBuf>) {
+    verified_dirs.insert(root.to_path_buf());
+    verified_dirs.extend(parent_dir_paths(root, rel));
+}
+
+/// Check that the directory components between `root` and `rel`'s parent
+/// contain no symlinks, and create `target_parent` if it does not exist yet.
+///
+/// `target_parent` is the already-computed `root.join(rel).parent()` (if any).
+/// Directories already recorded in `verified_dirs` are skipped, and directories
+/// checked or created here are added to it.
+///
+/// Returns the first symlinked directory component found, if any; otherwise
+/// `Ok(None)`.
+fn prepare_target_parent(
+    root: &Path,
+    rel: &Path,
+    target_parent: Option<&Path>,
+    verified_dirs: &mut HashSet<PathBuf>,
+) -> io::Result<Option<PathBuf>> {
+    if target_parent.is_some_and(|parent| verified_dirs.contains(parent)) {
+        return Ok(None);
+    }
+
+    if let Some(link) = first_symlink_in_parent(root, rel, verified_dirs)? {
+        return Ok(Some(link));
+    }
+
+    // An existing parent was already recorded as verified by the check above.
+    if let Some(parent) = target_parent
+        && !verified_dirs.contains(parent)
+    {
+        fs::create_dir_all(parent)?;
+        mark_parent_dirs_verified(root, rel, verified_dirs);
+    }
+
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -480,6 +545,28 @@ mod copy_file_list_tests {
     }
 
     #[test]
+    fn copy_file_list_reuses_existing_destination_directories() {
+        let dir = temp_dir("copy_list_existing_dirs");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        write_file(&src.join("nested").join("a.txt"), b"a");
+        write_file(&src.join("nested").join("b.txt"), b"b");
+        fs::create_dir_all(dst.join("nested")).unwrap();
+
+        let files = vec![
+            (PathBuf::from("nested").join("a.txt"), 1),
+            (PathBuf::from("nested").join("b.txt"), 1),
+        ];
+        let failures = copy_file_list(&src, &dst, &files, &hidden_bar(), || false).unwrap();
+
+        assert!(failures.is_empty());
+        assert_eq!(fs::read(dst.join("nested").join("a.txt")).unwrap(), b"a");
+        assert_eq!(fs::read(dst.join("nested").join("b.txt")).unwrap(), b"b");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn copy_file_list_stops_before_copying_when_cancelled() {
         let dir = temp_dir("copy_list_cancel");
         let src = dir.join("src");
@@ -596,6 +683,37 @@ mod copy_file_list_tests {
 
     #[cfg(unix)]
     #[test]
+    fn copy_file_list_rechecks_symlink_below_verified_parent() {
+        let dir = temp_dir("copy_list_cached_symlink");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        let outside = dir.join("outside");
+        write_file(&src.join("safe").join("one.txt"), b"one");
+        write_file(&src.join("safe").join("link").join("two.txt"), b"two");
+        fs::create_dir_all(dst.join("safe")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dst.join("safe").join("link")).unwrap();
+
+        // The first file verifies and caches `dst/safe`; the second must still
+        // detect the symlink in the component below it.
+        let files = vec![
+            (PathBuf::from("safe").join("one.txt"), 3),
+            (PathBuf::from("safe").join("link").join("two.txt"), 3),
+        ];
+        let failures = copy_file_list(&src, &dst, &files, &hidden_bar(), || false).unwrap();
+
+        assert_eq!(failures.len(), 1);
+        let (failed_path, error_message) = &failures[0];
+        assert_eq!(failed_path, &src.join("safe").join("link").join("two.txt"));
+        assert!(error_message.contains("symlink"));
+        assert_eq!(fs::read(dst.join("safe").join("one.txt")).unwrap(), b"one");
+        assert!(!outside.join("two.txt").exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn copy_file_list_preserves_destination_on_failed_copy() {
         let dir = temp_dir("copy_list_preserve");
         let src = dir.join("src");
@@ -650,8 +768,8 @@ mod copy_file_stream_tests {
         let src = dir.join("src.bin");
         let dst = dir.join("dst.bin");
 
-        // Larger than the 64 KiB copy buffer, forcing several read/write loops.
-        let content = vec![0xABu8; 128 * 1024];
+        // Larger than the copy buffer, forcing several read/write loops.
+        let content = vec![0xABu8; IO_BUFFER_SIZE * 2 + 1];
         write_file(&src, &content);
 
         copy_file_stream(&src, &dst, &hidden_bar()).unwrap();
@@ -780,9 +898,9 @@ mod files_differ_tests {
         let a = dir.join("a");
         let b = dir.join("b");
 
-        // Larger than the BufReader's default buffer, so the comparison loops
-        // over multiple chunks; the files differ only in the last byte.
-        let mut content_a = vec![b'x'; 64 * 1024];
+        // Larger than the comparison buffer, so the comparison loops over
+        // multiple chunks; the files differ only in the last byte.
+        let mut content_a = vec![b'x'; IO_BUFFER_SIZE * 2 + 1];
         let mut content_b = content_a.clone();
         *content_a.last_mut().unwrap() = b'a';
         *content_b.last_mut().unwrap() = b'b';
