@@ -135,14 +135,17 @@ Run `datadock --help` for all options or `datadock --version` for the version.
 
 ```sh
 datadock task add
+datadock task list
 datadock task remove
 ```
+
+`task list` prints the configured tasks with their name, source and destination paths, and `scan_contents`/`verify` settings. With no tasks configured, it prints a message and exits.
 
 `task add` prompts for the five task fields (see [Field reference](#field-reference)), validates them with the same rules used when loading the config, shows a summary, and asks for confirmation before appending the task to `tasks.toml`.
 
 `task remove` lists the configured tasks with their source and destination paths, lets you select one, and deletes it after confirmation. With no tasks configured, it prints a message and exits.
 
-Both commands rewrite the whole config file: the tasks loaded at startup are preserved, but comments and custom formatting are not. The file is replaced atomically, so a failed save leaves the previous config intact, and cancelling confirmation leaves it unchanged. Do not edit `tasks.toml` in another program while either command is running, or those edits will be overwritten.
+`task add` and `task remove` rewrite the whole config file: the tasks loaded at startup are preserved, but comments and custom formatting are not. The file is replaced atomically, so a failed save leaves the previous config intact, and cancelling confirmation leaves it unchanged. Do not edit `tasks.toml` in another program while either command is running, or those edits will be overwritten.
 
 ### Dry run
 

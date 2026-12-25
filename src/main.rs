@@ -1,20 +1,21 @@
+mod commands;
 mod config;
 mod core;
 #[cfg(test)]
 mod test_utils;
 
 use std::io::Write;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use clap::{Parser, Subcommand};
-use dialoguer::{Confirm, Input, Select};
+use clap::Parser;
 use indicatif::MultiProgress;
 use log::{error, info, warn};
 use terminal_size::{Width, terminal_size};
 
-use core::task::{Task, TaskListOutcome, TasksList};
+use commands::Commands;
+use commands::task::{TaskAction, add_task_interactively, list_tasks, remove_task_interactively};
+use core::task::{TaskListOutcome, TasksList};
 
 /// Configure a file-only logger that writes to `app.log` in the platform user
 /// data directory (e.g. `~/.local/share/datadock/app.log` on Linux).
@@ -57,150 +58,11 @@ fn print_divider() {
     println!("{}", "─".repeat(width));
 }
 
-/// Command-line arguments for `datadock`.
-#[derive(Parser, Debug)]
-#[command(
-    name = env!("CARGO_CRATE_NAME"),
-    version,
-    about = "Back up source directories to destination directories."
-)]
-struct Cli {
-    /// The subcommand to run.
-    #[command(subcommand)]
-    command: Option<Commands>,
-    /// List the files that would be copied without changing anything.
-    #[arg(long)]
-    dry_run: bool,
-}
-
-/// Subcommands for `datadock`.
-#[derive(Subcommand, Debug)]
-enum Commands {
-    /// Manage the task configuration.
-    Task {
-        /// The configuration action to perform.
-        #[command(subcommand)]
-        action: TaskAction,
-    },
-}
-
-/// Actions for `datadock task`.
-#[derive(Subcommand, Debug)]
-enum TaskAction {
-    /// Add a task to the config file interactively.
-    Add,
-    /// Remove a task from the config file interactively.
-    Remove,
-}
-
 /// Log and print an error, then exit with code `1`.
 fn exit_with_error(log_message: &str, console_message: &str, err: impl std::fmt::Display) -> ! {
     log::error!("{log_message}: {err}");
     eprintln!("{console_message}: {err}");
     std::process::exit(1);
-}
-
-/// Add a task to the config file interactively.
-///
-/// Returns an error when a prompt cannot be shown or read (for example, when
-/// standard input is not a terminal) or when the task cannot be added or saved.
-fn add_task_interactively(tasks_list: &mut TasksList) -> std::io::Result<()> {
-    // Ask user for the fields of a new task.
-    let name: String = Input::new()
-        .with_prompt("Enter the name of the new task")
-        .interact_text()?;
-    let src = PathBuf::from(
-        Input::<String>::new()
-            .with_prompt("Enter the source directory")
-            .interact_text()?,
-    );
-    let dst = PathBuf::from(
-        Input::<String>::new()
-            .with_prompt("Enter the destination directory")
-            .interact_text()?,
-    );
-    let scan_contents: bool = Confirm::new()
-        .with_prompt("Scan contents of source directory?")
-        .default(false)
-        .interact()?;
-    let verify: bool = Confirm::new()
-        .with_prompt("Verify file contents in destination after copying?")
-        .default(false)
-        .interact()?;
-
-    // Print a divider before confirming the task addition.
-    print_divider();
-
-    // Confirm with the user before adding the task to the list.
-    if Confirm::new()
-        .with_prompt(format!(
-            "Adding task \"{}\" with source \"{}\" and destination \"{}\", {} scanning contents. \
-            It will {} verify destination after copying. Continue?",
-            name,
-            src.display(),
-            dst.display(),
-            if scan_contents { "" } else { "not" },
-            if verify { "" } else { "not" }
-        ))
-        .default(true)
-        .interact()?
-    {
-        // Add the task directly to the list and persist it.
-        tasks_list.add_task(Task::new(name, src, dst, scan_contents, verify)?)?;
-        tasks_list.save()?;
-        println!("Task added successfully.");
-    }
-
-    Ok(())
-}
-
-/// Remove a task from the config file interactively.
-///
-/// Returns an error when a prompt cannot be shown or read (for example, when
-/// standard input is not a terminal) or when the task cannot be removed or
-/// saved.
-fn remove_task_interactively(tasks_list: &mut TasksList) -> std::io::Result<()> {
-    // Nothing to remove when no tasks are defined.
-    if tasks_list.tasks().is_empty() {
-        warn!("No tasks are configured; nothing to remove.");
-        println!("No tasks to remove.");
-        return Ok(());
-    }
-
-    // Label each task with its name and paths.
-    let items: Vec<String> = tasks_list
-        .tasks()
-        .iter()
-        .map(|task| {
-            format!(
-                "{}    ({} -> {})",
-                task.name(),
-                task.src().display(),
-                task.dst().display()
-            )
-        })
-        .collect();
-
-    // Let the user pick the task to remove.
-    let selection = Select::new()
-        .with_prompt("Select the task to remove")
-        .items(&items)
-        .default(0)
-        .interact()?;
-
-    // Confirm with the user before removing the task from the list.
-    if Confirm::new()
-        .with_prompt("Confirm removal of the selected task?")
-        .default(false)
-        .interact()?
-    {
-        // Remove the task directly and persist the updated list.
-        tasks_list.remove_task(selection)?;
-        tasks_list.save()?;
-        println!("Task removed successfully.");
-    }
-
-    Ok(())
 }
 
 /// Run the configured tasks or perform a dry run of them, logging progress and
@@ -316,7 +178,23 @@ fn run(tasks_list: &TasksList, dry_run: bool) {
     }
 }
 
-/// Run a `datadock` command: either add or remove a task in the config file, or
+/// Command-line arguments for `datadock`.
+#[derive(Parser, Debug)]
+#[command(
+    name = env!("CARGO_CRATE_NAME"),
+    version,
+    about = "Back up source directories to destination directories."
+)]
+struct Cli {
+    /// The subcommand to run.
+    #[command(subcommand)]
+    command: Option<Commands>,
+    /// List the files that would be copied without changing anything.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+/// Run a `datadock` command: list, add, or remove tasks in the config file, or
 /// load the configured tasks and run/dry-run them, logging progress and results
 /// to the log file and printing a summary to the console.
 fn main() {
@@ -345,8 +223,9 @@ fn main() {
 
     // Handle the subcommand or run the tasks.
     match cli.command {
-        // Add or remove tasks in the config file.
+        // List, add, or remove tasks in the config file.
         Some(Commands::Task { action }) => match action {
+            TaskAction::List => list_tasks(&tasks_list),
             TaskAction::Add => add_task_interactively(&mut tasks_list)
                 .unwrap_or_else(|e| exit_with_error("Failed to add task", "Error adding task", e)),
             TaskAction::Remove => remove_task_interactively(&mut tasks_list).unwrap_or_else(|e| {
