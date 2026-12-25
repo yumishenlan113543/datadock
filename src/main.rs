@@ -181,7 +181,7 @@ fn run(tasks_list: &TasksList, dry_run: bool) {
 /// Command-line arguments for `datadock`.
 #[derive(Parser, Debug)]
 #[command(
-    name = env!("CARGO_CRATE_NAME"),
+    name = env!("CARGO_BIN_NAME"),
     version,
     about = "Back up source directories to destination directories."
 )]
