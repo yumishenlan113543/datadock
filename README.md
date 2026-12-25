@@ -94,13 +94,13 @@ For regular use, prefer `cargo install datadock` or a prebuilt binary.
 3. **Preview the copy.** This lists what would be copied without changing anything:
 
    ```sh
-   datadock --dry-run
+   datadock run --dry-run
    ```
 
 4. **Run the backup:**
 
    ```sh
-   datadock
+   datadock run
    ```
 
 On first use, `datadock` creates an empty `tasks.toml` if it does not exist. See [Configuration](#configuration) for where it lives.
@@ -114,10 +114,10 @@ On first use, `datadock` creates an empty `tasks.toml` if it does not exist. See
 ### Running tasks
 
 ```sh
-datadock
+datadock run
 ```
 
-`datadock` loads `tasks.toml`, prints how many tasks were loaded, and runs every task whose `src` and `dst` are present, with one progress bar per task. When the run finishes, it prints a summary:
+`datadock run` loads `tasks.toml`, prints how many tasks were loaded, and runs every task whose `src` and `dst` are present, with one progress bar per task. When the run finishes, it prints a summary:
 
 ```text
 Run finished: 2 task(s) succeeded, 0 task(s) failed, 0 file(s) failed.
@@ -129,7 +129,7 @@ Run finished: 2 task(s) succeeded, 0 task(s) failed, 0 file(s) failed.
 
 Press Ctrl-C to cancel. Each running task stops scanning as soon as possible; if it is already copying a file, that file finishes, then the task stops before starting the next one. Tasks that have not started are skipped, and verification is skipped. Files already copied remain in place. Additional Ctrl-C presses are ignored while the running tasks finish. The run reports how many tasks were stopped or skipped (they are not counted as failures) and exits with code `130`.
 
-Run `datadock --help` for all options or `datadock --version` for the version.
+Run `datadock <command> --help` for all options or `datadock --version` for the version.
 
 ### Managing tasks
 
@@ -149,10 +149,10 @@ datadock task remove
 
 ### Dry run
 
-Pass `--dry-run` to preview a run without copying anything:
+Pass `--dry-run` to `run` to preview a run without copying anything:
 
 ```sh
-datadock --dry-run
+datadock run --dry-run
 ```
 
 For each task whose `src` and `dst` both exist and are directories, it prints the absolute source path of every file that would be copied, using the same rules as a real run (see [What gets copied](#what-gets-copied)). Up-to-date, hidden, and ignored files are omitted; tasks with a missing `src` or `dst` are skipped. A dry run does not create directories, copy or delete files, show progress bars, or print the summary. Startup may still create the config and log locations. `scan_contents` still controls whether changed files are reported, and a task whose scan fails is reported without stopping the remaining tasks.
@@ -294,7 +294,7 @@ Missing directories are allowed—the task is skipped at run time until both exi
 The log is truncated at the start of each run. The default level is `Info`; set `RUST_LOG` to change it, for example:
 
 ```sh
-RUST_LOG=debug datadock
+RUST_LOG=debug datadock run
 ```
 
 ---
