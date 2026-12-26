@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use colored::Colorize;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use log::{info, warn};
 
@@ -43,7 +44,7 @@ impl Task {
         let is_cancelled = || cancel.load(Ordering::Relaxed);
         let files_to_copy = match self.compute_files_to_copy(
             &mut |message| {
-                bar.println(message);
+                bar.println(message.red().to_string());
             },
             &is_cancelled,
         ) {
@@ -132,7 +133,11 @@ impl Task {
             return;
         }
 
-        bar.println(format!("Verifying files in {}...", self.dst.display()));
+        bar.println(
+            format!("Verifying files in {}...", self.dst.display())
+                .cyan()
+                .to_string(),
+        );
         let mut retry_list: Vec<(PathBuf, u64)> = Vec::new();
         for (src_path, size) in files_to_copy {
             // Stop verifying once a cancellation was requested.
@@ -143,21 +148,29 @@ impl Task {
             match files_differ(&self.src.join(src_path), &dst_path) {
                 Ok(false) => {}
                 Ok(true) => {
-                    bar.println(format!(
-                        "Verification failed: \"{}\" differs from its copy in \"{}\", adding to the retry list...",
-                        src_path.display(),
-                        self.dst.display()
-                    ));
+                    bar.println(
+                        format!(
+                            "Verification failed: \"{}\" differs from its copy in \"{}\", adding to the retry list...",
+                            src_path.display(),
+                            self.dst.display()
+                        )
+                        .yellow()
+                        .to_string(),
+                    );
                     retry_list.push((src_path.clone(), *size));
                 }
                 // A missing destination copy means the original copy failed,
                 // so retry it as well.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    bar.println(format!(
-                        "Verification failed: \"{}\" is missing from \"{}\", adding to the retry list...",
-                        src_path.display(),
-                        self.dst.display()
-                    ));
+                    bar.println(
+                        format!(
+                            "Verification failed: \"{}\" is missing from \"{}\", adding to the retry list...",
+                            src_path.display(),
+                            self.dst.display()
+                        )
+                        .yellow()
+                        .to_string(),
+                    );
                     retry_list.push((src_path.clone(), *size));
                 }
                 // Any other comparison error is reported as a failed file,
@@ -245,16 +258,24 @@ impl TasksList {
                             "Task `{}`: skipped because a cancellation was requested",
                             task.name
                         );
-                        let _ = mp.println(format!(
-                            "Task `{}`: skipped because a cancellation was requested",
-                            task.name
-                        ));
+                        let _ = mp.println(
+                            format!(
+                                "Task `{}`: skipped because a cancellation was requested",
+                                task.name
+                            )
+                            .yellow()
+                            .to_string(),
+                        );
                         continue;
                     }
 
                     if task.directories_exist() {
                         info!("Task `{}`: starting...", task.name);
-                        let _ = mp.println(format!("Task `{}`: starting...", task.name));
+                        let _ = mp.println(
+                            format!("Task `{}`: starting...", task.name)
+                                .cyan()
+                                .to_string(),
+                        );
                         let bar = mp.add(ProgressBar::new(0));
                         let task_cancel = Arc::clone(&cancel);
                         let task_name = task.name.as_str();
@@ -265,10 +286,14 @@ impl TasksList {
                             "Task `{}`: at least one folder is missing or not a directory, skipping...",
                             task.name
                         );
-                        let _ = mp.println(format!(
-                            "Task `{}`: at least one folder is missing or not a directory, skipping...",
-                            task.name
-                        ));
+                        let _ = mp.println(
+                            format!(
+                                "Task `{}`: at least one folder is missing or not a directory, skipping...",
+                                task.name
+                            )
+                            .yellow()
+                            .to_string(),
+                        );
                     }
                 }
 
@@ -314,9 +339,14 @@ impl TasksList {
         for task in &self.tasks {
             if task.directories_exist() {
                 info!("Task `{}`: dry run...", task.name);
-                writeln!(out, "Task `{}`: dry run...", task.name).unwrap();
+                writeln!(
+                    out,
+                    "{}",
+                    format!("Task `{}`: dry run...", task.name).cyan().bold()
+                )
+                .unwrap();
                 match task.dry_run(&mut |message| {
-                    writeln!(out, "Task `{}`: {message}", task.name).unwrap();
+                    writeln!(out, "{}", format!("Task `{}`: {message}", task.name).red()).unwrap();
                 }) {
                     Ok(paths) => {
                         info!(
@@ -326,9 +356,13 @@ impl TasksList {
                         );
                         writeln!(
                             out,
-                            "Task `{}`: dry run found {} file(s) to copy:",
-                            task.name,
-                            paths.len()
+                            "{}",
+                            format!(
+                                "Task `{}`: dry run found {} file(s) to copy:",
+                                task.name,
+                                paths.len()
+                            )
+                            .green()
                         )
                         .unwrap();
                         for path in paths {
@@ -338,7 +372,12 @@ impl TasksList {
                     Err(e) => {
                         failures += 1;
                         warn!("Task `{}`: dry run failed: {e}", task.name);
-                        writeln!(out, "Task `{}`: dry run failed: {e}", task.name).unwrap();
+                        writeln!(
+                            out,
+                            "{}",
+                            format!("Task `{}`: dry run failed: {e}", task.name).red()
+                        )
+                        .unwrap();
                     }
                 }
             } else {
@@ -348,9 +387,14 @@ impl TasksList {
                 );
                 writeln!(
                     out,
-                    "Task `{}`: at least one folder is missing or not a directory, skipping dry run...",
-                    task.name
-                ).unwrap();
+                    "{}",
+                    format!(
+                        "Task `{}`: at least one folder is missing or not a directory, skipping dry run...",
+                        task.name
+                    )
+                    .yellow()
+                )
+                .unwrap();
             }
         }
 

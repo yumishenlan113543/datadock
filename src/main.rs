@@ -5,6 +5,7 @@ mod core;
 mod test_utils;
 
 use clap::Parser;
+use colored::Colorize;
 use log::{error, info};
 use terminal_size::{Width, terminal_size};
 
@@ -57,7 +58,7 @@ fn print_divider() {
 /// Log and print an error, then exit with code `1`.
 fn exit_with_error(log_message: &str, console_message: &str, err: impl std::fmt::Display) -> ! {
     log::error!("{log_message}: {err}");
-    eprintln!("{console_message}: {err}");
+    eprintln!("{}", format!("{console_message}: {err}").red());
     std::process::exit(1);
 }
 
@@ -83,20 +84,23 @@ fn main() {
 
     // Initialize the file logger.
     if let Err(e) = init_file_logger() {
-        eprintln!("Failed to initialize logging: {e}");
+        eprintln!("{}", format!("Failed to initialize logging: {e}").red());
         std::process::exit(1);
     }
 
     // Load the tasks list.
-    println!("Loading the tasks...");
+    println!("{}", "Loading the tasks...".cyan());
     let mut tasks_list = TasksList::default();
     tasks_list.load().unwrap_or_else(|e| {
         error!("Failed to load tasks: {e}");
-        eprintln!("Failed to load tasks: {e}");
+        eprintln!("{}", format!("Failed to load tasks: {e}").red());
         std::process::exit(1);
     });
     info!("Successfully loaded {} task(s)", tasks_list.tasks().len());
-    println!("Successfully loaded {} task(s)", tasks_list.tasks().len());
+    println!(
+        "{}",
+        format!("Successfully loaded {} task(s)", tasks_list.tasks().len()).green()
+    );
 
     // Print a divider.
     print_divider();

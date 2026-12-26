@@ -4,6 +4,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use colored::Colorize;
 use indicatif::MultiProgress;
 use log::{error, info, warn};
 
@@ -21,7 +22,7 @@ pub(crate) fn run(tasks_list: &TasksList, dry_run: bool) {
     // Nothing to do when no tasks are defined.
     if tasks_list.tasks().is_empty() {
         warn!("No tasks are configured; nothing to run.");
-        println!("No tasks to run.");
+        println!("{}", "No tasks to run.".yellow());
         return;
     }
 
@@ -29,7 +30,7 @@ pub(crate) fn run(tasks_list: &TasksList, dry_run: bool) {
     match dry_run {
         true => {
             // Perform a dry run of every task, printing the results to the console.
-            println!("Performing a dry run of every task...");
+            println!("{}", "Performing a dry run of every task...".cyan().bold());
             let scan_failures = tasks_list.dry_run(&mut std::io::stdout());
             if scan_failures > 0 {
                 // A task whose scan failed was already reported; make the
@@ -51,12 +52,12 @@ pub(crate) fn run(tasks_list: &TasksList, dry_run: bool) {
             })
             .unwrap_or_else(|e| {
                 error!("Failed to set Ctrl-C handler: {e}");
-                eprintln!("Failed to set Ctrl-C handler: {e}");
+                eprintln!("{}", format!("Failed to set Ctrl-C handler: {e}").red());
                 std::process::exit(1);
             });
 
             // Run the tasks.
-            println!("Running the tasks...");
+            println!("{}", "Running the tasks...".cyan().bold());
             let progress = MultiProgress::new();
             let TaskListOutcome {
                 succeeded,
@@ -79,16 +80,23 @@ pub(crate) fn run(tasks_list: &TasksList, dry_run: bool) {
             // Handle task errors.
             for error in copy_errors {
                 error!("{error}");
-                eprintln!("{error}");
+                eprintln!("{}", format!("{error}").red());
             }
             for (task_name, panic) in thread_panics {
                 error!("Task `{task_name}`: worker thread panicked: {panic:?}");
-                eprintln!("Task `{task_name}`: worker thread panicked: {panic:?}");
+                eprintln!(
+                    "{}",
+                    format!("Task `{task_name}`: worker thread panicked: {panic:?}").red()
+                );
             }
             for (failed_file, error_message) in failed_files {
                 eprintln!(
-                    "Failed to copy file \"{}\": {error_message}",
-                    failed_file.display()
+                    "{}",
+                    format!(
+                        "Failed to copy file \"{}\": {error_message}",
+                        failed_file.display()
+                    )
+                    .red()
                 )
             }
 
@@ -98,17 +106,26 @@ pub(crate) fn run(tasks_list: &TasksList, dry_run: bool) {
                 "Run finished: {succeeded} task(s) succeeded, \
                         {failed} task(s) failed, {failed_file_count} file(s) failed"
             );
-            println!(
+            let summary = format!(
                 "Run finished: {succeeded} task(s) succeeded, \
                         {failed} task(s) failed, {failed_file_count} file(s) failed."
             );
+            let summary = if failed > 0 || failed_file_count > 0 {
+                summary.red()
+            } else {
+                summary.green()
+            };
+            println!("{summary}");
 
             // A cancelled run is reported separately and uses the conventional
             // exit code for an interrupt. The count includes running tasks that
             // stopped and tasks skipped because cancellation arrived first.
             if cancelled > 0 {
                 info!("Run cancelled: {cancelled} task(s) stopped or skipped");
-                println!("Run cancelled: {cancelled} task(s) stopped or skipped.");
+                println!(
+                    "{}",
+                    format!("Run cancelled: {cancelled} task(s) stopped or skipped.").yellow()
+                );
                 let _ = std::io::stdout().flush();
                 std::process::exit(130);
             }
