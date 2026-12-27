@@ -38,6 +38,8 @@
 
 ## Installation
 
+> **Platform support:** Automated testing and building for macOS is too expensive, so for now `datadock` only officially supports Windows and Linux.
+
 The methods below are listed from most to least recommended.
 
 ### Installing from crates.io
@@ -57,11 +59,9 @@ If you don't have a Rust toolchain, download the binary for your platform from t
 | Platform | Binary |
 | --- | --- |
 | Linux x86_64 | `datadock-linux-x86_64` |
-| macOS (Apple Silicon) | `datadock-macos-aarch64` |
-| macOS (Intel) | `datadock-macos-x86_64` |
 | Windows x86_64 | `datadock-windows-x86_64.exe` |
 
-Make it executable if needed (`chmod +x datadock-*` on Linux/macOS), then run it directly.
+Make it executable if needed (`chmod +x datadock-*` on Linux), then run it directly.
 
 ### Building from source
 
@@ -240,7 +240,6 @@ Tasks are grouped into dependency-ordered layers: a task whose `src` is another 
 | Platform | Config (`tasks.toml`) | Log (`app.log`) |
 | --- | --- | --- |
 | Linux | `$XDG_CONFIG_HOME/datadock/tasks.toml` (or `~/.config/datadock/tasks.toml`) | `$XDG_DATA_HOME/datadock/app.log` (or `~/.local/share/datadock/app.log`) |
-| macOS | `~/Library/Application Support/datadock/tasks.toml` | `~/Library/Application Support/datadock/app.log` |
 | Windows | `%APPDATA%\datadock\config\tasks.toml` | `%APPDATA%\datadock\data\app.log` |
 
 ### tasks.toml format
