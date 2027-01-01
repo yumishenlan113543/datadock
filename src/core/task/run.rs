@@ -25,7 +25,8 @@ impl Task {
     ///
     /// Scanning and copying stop when `cancel` becomes `true`: scanning stops
     /// at the next entry, a file currently being copied is finished,
-    /// verification is skipped, and the outcome reports `cancelled`.
+    /// verification is skipped, and the outcome reports `cancelled`. A task
+    /// with no files to copy returns immediately without copying or verifying.
     pub(super) fn run(&self, bar: ProgressBar, cancel: Arc<AtomicBool>) -> io::Result<TaskOutcome> {
         // Style the bar and show what the task is doing while its file list is
         // computed. The caller registered `bar`, so clear it on failure
@@ -75,15 +76,22 @@ impl Task {
                 self.name,
                 self.src.display()
             );
-        } else {
-            info!(
-                "Task `{}`: {} file(s) to copy from \"{}\" to \"{}\"",
-                self.name,
-                files_to_copy.len(),
-                self.src.display(),
-                self.dst.display()
-            );
+            // Nothing to copy, so stop the task now instead of entering the
+            // copy and verification passes with an empty file list.
+            bar.finish_and_clear();
+            return Ok(TaskOutcome {
+                failed_files: Vec::new(),
+                cancelled: false,
+            });
         }
+
+        info!(
+            "Task `{}`: {} file(s) to copy from \"{}\" to \"{}\"",
+            self.name,
+            files_to_copy.len(),
+            self.src.display(),
+            self.dst.display()
+        );
 
         // Size the bar in bytes now that the file list is known.
         bar.set_length(files_to_copy.iter().map(|(_, size)| *size).sum());
@@ -96,7 +104,7 @@ impl Task {
         // Verify the destination files after copying, and retry any that
         // are missing or differ from their source. A cancelled run skips
         // verification and does not retry any files.
-        if self.verify && !files_to_copy.is_empty() {
+        if self.verify {
             self.verify_and_retry(&files_to_copy, &bar, &cancel, &mut result);
         }
 
@@ -684,6 +692,25 @@ mod run_tests {
         assert!(!outcome.cancelled);
         assert!(outcome.failed_files.is_empty());
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"hello");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn run_finishes_directly_when_there_is_nothing_to_copy() {
+        let dir = temp_dir("run_nothing_to_copy");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        write_file(&src.join("a.txt"), b"same");
+        write_file(&dst.join("a.txt"), b"same");
+
+        let outcome = run_task(&verified_task("t", &src, &dst), not_cancelled()).unwrap();
+
+        // An up-to-date task stops before copying or verifying and still counts
+        // as a normal successful task, not a cancelled one.
+        assert!(!outcome.cancelled);
+        assert!(outcome.failed_files.is_empty());
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"same");
 
         fs::remove_dir_all(&dir).unwrap();
     }
