@@ -28,7 +28,7 @@ impl Task {
     /// verification is skipped, and the outcome reports `cancelled`.
     pub(super) fn run(&self, bar: ProgressBar, cancel: Arc<AtomicBool>) -> io::Result<TaskOutcome> {
         // Style the bar and show what the task is doing while its file list is
-        // computed. The caller registered `bar`, so abandon it on failure
+        // computed. The caller registered `bar`, so clear it on failure
         // instead of leaving it displayed as unfinished.
         bar.set_style(
             ProgressStyle::with_template(
@@ -50,7 +50,7 @@ impl Task {
         ) {
             Ok(files) => files,
             Err(error) => {
-                bar.abandon();
+                bar.finish_and_clear();
                 return Err(error);
             }
         };
@@ -62,7 +62,7 @@ impl Task {
                 "Task `{}`: cancelled while scanning for files to copy",
                 self.name
             );
-            bar.abandon();
+            bar.finish_and_clear();
             return Ok(TaskOutcome {
                 failed_files: Vec::new(),
                 cancelled: true,
@@ -100,14 +100,10 @@ impl Task {
             self.verify_and_retry(&files_to_copy, &bar, &cancel, &mut result);
         }
 
-        // Mark the bar as abandoned, not completed, when the task was
-        // cancelled so the display does not imply that it finished.
+        // Clear the bar immediately when the task finishes so completed or
+        // cancelled tasks do not leave stale bars on screen.
         let cancelled = cancel.load(Ordering::Relaxed);
-        if cancelled {
-            bar.abandon();
-        } else {
-            bar.finish();
-        }
+        bar.finish_and_clear();
         result.map(|failures| TaskOutcome {
             failed_files: failures,
             cancelled,
@@ -232,8 +228,9 @@ impl TasksList {
     /// source is another task's destination runs only after that earlier task
     /// has finished. Tasks within one layer run in parallel.
     ///
-    /// One [`ProgressBar`] is added to `mp` per started task, and the bars for
-    /// all running tasks are rendered together.
+    /// One [`ProgressBar`] is added to `mp` per started task, the bars for all
+    /// running tasks are rendered together, and each bar is cleared as soon as
+    /// its task finishes.
     ///
     /// The same `cancel` flag is shared with every task thread; setting it to
     /// `true` makes each running task stop after its current file. Tasks that
