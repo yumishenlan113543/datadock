@@ -16,6 +16,7 @@
   - [Running tasks](#running-tasks)
   - [Managing tasks](#managing-tasks)
   - [Dry run](#dry-run)
+  - [Shell completions](#shell-completions)
   - [Exit codes](#exit-codes)
 - [How a task works](#how-a-task-works)
   - [Directories and paths](#directories-and-paths)
@@ -144,6 +145,18 @@ datadock run --dry-run
 ```
 
 For each task whose `src` and `dst` both exist and are directories, it prints the absolute source path of every file that would be copied, using the same rules as a real run (see [What gets copied](#what-gets-copied)). Up-to-date, hidden, and ignored files are omitted; tasks with a missing `src` or `dst` are skipped. A dry run does not create directories, copy or delete files, show progress bars, or print the summary. Startup may still create the config and log locations. `scan_contents` still controls whether changed files are reported, and a task whose scan fails is reported without stopping the remaining tasks.
+
+### Shell completions
+
+Generate a completion script for your shell and write it to stdout:
+
+```sh
+datadock completions bash > ~/.local/share/bash-completion/completions/datadock
+datadock completions zsh > ~/.zfunc/_datadock
+datadock completions fish > ~/.config/fish/completions/datadock.fish
+```
+
+Supported shells are `bash`, `elvish`, `fish`, `powershell`, and `zsh`. The command writes only the completion script to stdout: it does not load or create `tasks.toml`, initialize the log file, print status messages, or require a TTY.
 
 ### Exit codes
 

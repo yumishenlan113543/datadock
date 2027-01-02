@@ -4,7 +4,7 @@ mod core;
 #[cfg(test)]
 mod test_utils;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use colored::Colorize;
 use log::{error, info};
 use terminal_size::{Width, terminal_size};
@@ -82,6 +82,18 @@ fn main() {
     // Parse command-line arguments.
     let cli = Cli::parse();
 
+    // Generate shell completions and exit before loading config or logging.
+    if let Commands::Completions { shell } = &cli.command {
+        let mut command = Cli::command();
+        clap_complete::generate(
+            *shell,
+            &mut command,
+            env!("CARGO_BIN_NAME"),
+            &mut std::io::stdout(),
+        );
+        return;
+    }
+
     // Initialize the file logger.
     if let Err(e) = init_file_logger() {
         eprintln!("{}", format!("Failed to initialize logging: {e}").red());
@@ -118,5 +130,7 @@ fn main() {
                 exit_with_error("Failed to remove task", "Error removing task", e)
             }),
         },
+        // Handled above before loading tasks.
+        Commands::Completions { .. } => unreachable!(),
     }
 }

@@ -4,6 +4,7 @@ pub(crate) mod run;
 pub(crate) mod task;
 
 use clap::Subcommand;
+use clap_complete::Shell;
 
 use task::TaskAction;
 
@@ -21,5 +22,11 @@ pub(crate) enum Commands {
         /// The configuration action to perform.
         #[command(subcommand)]
         action: TaskAction,
+    },
+    /// Generate shell completions.
+    Completions {
+        /// The shell to generate completions for.
+        #[arg(value_enum)]
+        shell: Shell,
     },
 }
