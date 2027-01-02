@@ -63,18 +63,6 @@ If you don't have a Rust toolchain, download the binary for your platform from t
 
 Make it executable if needed (`chmod +x datadock-*` on Linux), then run it directly.
 
-### Building from source
-
-`datadock` requires a stable Rust toolchain (edition 2024). Install Rust with [rustup](https://rustup.rs), then build from the project root:
-
-```sh
-cargo build --release   # binary is written to target/release/datadock
-cargo test              # optional: run the test suite
-cargo run               # optional: compile and run a debug build
-```
-
-For regular use, prefer `cargo install datadock` or a prebuilt binary.
-
 ---
 
 ## Quick start
